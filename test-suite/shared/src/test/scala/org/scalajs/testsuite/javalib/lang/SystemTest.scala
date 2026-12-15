@@ -181,7 +181,7 @@ class SystemTest {
       test(-1048576, Double.NegativeInfinity)
 
       // See the comment in CoreWasmLib.genConstantBoxGlobals()
-      val expectedUnitIDHashCode = if (isWasmModule) -1 else 0
+      val expectedUnitIDHashCode = if (executingInPureWebAssembly) -1 else 0
       test(expectedUnitIDHashCode, ())
     }
   }
