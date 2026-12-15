@@ -21,5 +21,6 @@ object LinkingInfo {
   object ModuleKind {
     final val NoModule = 1
     final val WasmModule = 4
+    final val WasmComponent = 5
   }
 }
