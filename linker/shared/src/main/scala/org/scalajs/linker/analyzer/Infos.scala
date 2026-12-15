@@ -69,6 +69,7 @@ object Infos {
       val referencedFieldClasses: Map[FieldName, ClassName],
       val methods: Array[Map[MethodName, MethodInfo]],
       val jsNativeMembers: Map[MethodName, JSNativeLoadSpec],
+      val wasmImportedMembers: Set[MethodName],
       val witTypeDef: Option[ReachabilityInfo],
       val witAliases: Option[ReachabilityInfo],
       val witNativeMembers: Map[MethodName, ReachabilityInfo],
@@ -90,23 +91,24 @@ object Infos {
       byClass: Array[ReachabilityInfoInClass],
       lambdaDescriptorsUsed: Array[NewLambda.Descriptor],
       globalFlags: ReachabilityInfo.Flags,
-      referencedLinkTimeProperties: Array[(String, Type)],
-      jsInteropUsages: Array[(Position, String)]
+      referencedLinkTimeProperties: Array[(String, Type)]
   ) extends ReachabilityInfo(version, byClass, lambdaDescriptorsUsed,
-          globalFlags, referencedLinkTimeProperties, jsInteropUsages)
+          globalFlags, referencedLinkTimeProperties)
 
   object MethodInfo {
     def apply(isAbstract: Boolean, reachabilityInfo: ReachabilityInfo): MethodInfo = {
       import reachabilityInfo._
       new MethodInfo(isAbstract, version, byClass, lambdaDescriptorsUsed,
-          globalFlags, referencedLinkTimeProperties, jsInteropUsages)
+          globalFlags, referencedLinkTimeProperties)
     }
   }
 
   final class TopLevelExportInfo private[Infos] (
       val reachability: ReachabilityInfo,
       val moduleID: ModuleID,
-      val exportName: String
+      val exportName: String,
+      val isWasmExport: Boolean,
+      val isWitExport: Boolean
   )
 
   sealed class ReachabilityInfo private[Infos] (
@@ -119,8 +121,7 @@ object Infos {
       val byClass: Array[ReachabilityInfoInClass],
       val lambdaDescriptorsUsed: Array[NewLambda.Descriptor],
       val globalFlags: ReachabilityInfo.Flags,
-      val referencedLinkTimeProperties: Array[(String, Type)],
-      val jsInteropUsages: Array[(Position, String)]
+      val referencedLinkTimeProperties: Array[(String, Type)]
   )
 
   object ReachabilityInfo {
@@ -134,7 +135,7 @@ object Infos {
     final val FlagUsedOrphanAwait = 1 << 5
     final val FlagUsedClassSuperClass = 1 << 6
     final val FlagNeedsDesugaring = 1 << 7
-    final val FlagUsedJSInPureWasm = 1 << 8
+    final val FlagUsedJSInterop = 1 << 8
   }
 
   /** Things from a given class that are reached by one method. */
@@ -201,6 +202,10 @@ object Infos {
   ) extends MemberReachabilityInfo
 
   final case class WasmWitNativeMemberReachable private[Infos] (
+      methodName: MethodName)
+      extends MemberReachabilityInfo
+
+  final case class WasmImportedMemberReachable private[Infos] (
       val methodName: MethodName
   ) extends MemberReachabilityInfo
 
@@ -210,7 +215,6 @@ object Infos {
     private val lambdaDescriptorsUsed = mutable.Set.empty[NewLambda.Descriptor]
     private var flags: ReachabilityInfo.Flags = 0
     private val linkTimeProperties = mutable.ListBuffer.empty[(String, Type)]
-    private val jsInteropUsages = mutable.ListBuffer.empty[(Position, String)]
 
     private def forClass(cls: ClassName): ReachabilityInfoInClassBuilder =
       byClass.getOrElseUpdate(cls, new ReachabilityInfoInClassBuilder(cls))
@@ -305,6 +309,11 @@ object Infos {
 
     def addWasmWitNativeMemberUsed(cls: ClassName, member: MethodName): this.type = {
       forClass(cls).addWasmWitNativeMemberUsed(member)
+      this
+    }
+
+    def addWasmImportedMemberUsed(cls: ClassName, member: MethodName): this.type = {
+      forClass(cls).addWasmImportedMemberUsed(member)
       this
     }
 
@@ -427,10 +436,8 @@ object Infos {
     def markNeedsDesugaring(): this.type =
       setFlag(ReachabilityInfo.FlagNeedsDesugaring)
 
-    def addJSInteropUsage(tree: Tree): this.type = {
-      jsInteropUsages += ((tree.pos, tree.show))
-      setFlag(ReachabilityInfo.FlagUsedJSInPureWasm)
-    }
+    def addUsedJSInterop(): this.type =
+      setFlag(ReachabilityInfo.FlagUsedJSInterop)
 
     def addReferencedLinkTimeProperty(linkTimeProperty: LinkTimeProperty): this.type = {
       markNeedsDesugaring()
@@ -447,19 +454,14 @@ object Infos {
         if (linkTimeProperties.isEmpty) emptyLinkTimePropertyArray
         else linkTimeProperties.toArray
 
-      val jsInteropUsagesArray =
-        if (jsInteropUsages.isEmpty) emptyJSInteropUsagesArray
-        else jsInteropUsages.toArray
-
       new ReachabilityInfo(version, byClass.valuesIterator.map(_.result()).toArray,
-          lambdaDescriptorsUsedArray, flags, referencedLinkTimeProperties, jsInteropUsagesArray)
+          lambdaDescriptorsUsedArray, flags, referencedLinkTimeProperties)
     }
   }
 
   object ReachabilityInfoBuilder {
     private val emptyLinkTimePropertyArray = new Array[(String, Type)](0)
     private val emptyLambdaDescriptorArray = new Array[NewLambda.Descriptor](0)
-    private val emptyJSInteropUsagesArray = new Array[(Position, String)](0)
   }
 
   final class ReachabilityInfoInClassBuilder(val className: ClassName) {
@@ -469,6 +471,7 @@ object Infos {
     private val methodsCalledStatically = mutable.Set.empty[NamespacedMethodName]
     private val jsNativeMembersUsed = mutable.Set.empty[MethodName]
     private val wasmwitNativeMembersUsed = mutable.Set.empty[MethodName]
+    private val wasmImportedMembersUsed = mutable.Set.empty[MethodName]
     private var flags: ReachabilityInfoInClass.Flags = 0
 
     def addFieldRead(field: FieldName): this.type = {
@@ -530,6 +533,11 @@ object Infos {
       this
     }
 
+    def addWasmImportedMemberUsed(member: MethodName): this.type = {
+      wasmImportedMembersUsed += member
+      this
+    }
+
     private def setFlag(flag: ReachabilityInfoInClass.Flags): this.type = {
       flags |= flag
       this
@@ -557,6 +565,7 @@ object Infos {
           methodsCalled.iterator.map(MethodReachable(_)) ++
           methodsCalledStatically.iterator.map(MethodStaticallyReachable(_)) ++
           jsNativeMembersUsed.iterator.map(JSNativeMemberReachable(_)) ++
+          wasmImportedMembersUsed.iterator.map(WasmImportedMemberReachable(_)) ++
           wasmwitNativeMembersUsed.iterator.map(WasmWitNativeMemberReachable(_))
       ).toArray
 
@@ -568,8 +577,7 @@ object Infos {
     }
   }
 
-  final class InfoGenerator(linkTimeProperties: LinkTimeProperties,
-      registerJSInterop: Boolean) {
+  final class InfoGenerator(linkTimeProperties: LinkTimeProperties) {
     def genReferencedFieldClasses(fields: List[AnyFieldDef]): Map[FieldName, ClassName] = {
       val builder = Map.newBuilder[FieldName, ClassName]
 
@@ -595,7 +603,7 @@ object Infos {
      *  [[org.scalajs.ir.Trees.MethodDef Trees.MethodDef]].
      */
     def generateMethodInfo(methodDef: MethodDef): MethodInfo = {
-      new GenInfoTraverser(methodDef.version, linkTimeProperties, registerJSInterop)
+      new GenInfoTraverser(methodDef.version, linkTimeProperties)
         .generateMethodInfo(methodDef)
     }
 
@@ -603,7 +611,7 @@ object Infos {
      *  [[org.scalajs.ir.Trees.JSConstructorDef Trees.JSConstructorDef]].
      */
     def generateJSConstructorInfo(ctorDef: JSConstructorDef): ReachabilityInfo = {
-      new GenInfoTraverser(ctorDef.version, linkTimeProperties, registerJSInterop)
+      new GenInfoTraverser(ctorDef.version, linkTimeProperties)
         .generateJSConstructorInfo(ctorDef)
     }
 
@@ -611,7 +619,7 @@ object Infos {
      *  [[org.scalajs.ir.Trees.JSMethodDef Trees.JSMethodDef]].
      */
     def generateJSMethodInfo(methodDef: JSMethodDef): ReachabilityInfo = {
-      new GenInfoTraverser(methodDef.version, linkTimeProperties, registerJSInterop)
+      new GenInfoTraverser(methodDef.version, linkTimeProperties)
         .generateJSMethodInfo(methodDef)
     }
 
@@ -619,7 +627,7 @@ object Infos {
      *  [[org.scalajs.ir.Trees.JSPropertyDef Trees.JSPropertyDef]].
      */
     def generateJSPropertyInfo(propertyDef: JSPropertyDef): ReachabilityInfo = {
-      new GenInfoTraverser(propertyDef.version, linkTimeProperties, registerJSInterop)
+      new GenInfoTraverser(propertyDef.version, linkTimeProperties)
         .generateJSPropertyInfo(propertyDef)
     }
 
@@ -631,31 +639,32 @@ object Infos {
     /** Generates the [[MethodInfo]] for the top-level exports. */
     def generateTopLevelExportInfo(enclosingClass: ClassName,
         topLevelExportDef: TopLevelExportDef): TopLevelExportInfo = {
-      val info = new GenInfoTraverser(Version.Unversioned, linkTimeProperties, registerJSInterop)
+      val info = new GenInfoTraverser(Version.Unversioned, linkTimeProperties)
         .generateTopLevelExportInfo(enclosingClass, topLevelExportDef)
       new TopLevelExportInfo(info,
           ModuleID(topLevelExportDef.moduleID),
-          topLevelExportDef.topLevelExportName)
+          topLevelExportDef.topLevelExportName,
+          topLevelExportDef.isWasmExport, topLevelExportDef.isWitExport)
     }
 
     def generateWitNativeMember(member: WitNativeMemberDef): MethodInfo = {
-      new GenInfoTraverser(Version.Unversioned, linkTimeProperties, registerJSInterop)
+      new GenInfoTraverser(Version.Unversioned, linkTimeProperties)
         .generateWitNativeMember(member)
     }
 
     def generateWitTypeDef(classDef: ClassDef): ReachabilityInfo = {
-      new GenInfoTraverser(Version.Unversioned, linkTimeProperties, registerJSInterop)
+      new GenInfoTraverser(Version.Unversioned, linkTimeProperties)
         .generateWitTypeDef(classDef)
     }
 
     def generateWitAliases(aliases: List[WitAliasDef]): ReachabilityInfo = {
-      new GenInfoTraverser(Version.Unversioned, linkTimeProperties, registerJSInterop)
+      new GenInfoTraverser(Version.Unversioned, linkTimeProperties)
         .generateWitAliases(aliases)
     }
   }
 
   private final class GenInfoTraverser(version: Version,
-      linkTimeProperties: LinkTimeProperties, registerJSInterop: Boolean)
+      linkTimeProperties: LinkTimeProperties)
       extends Traverser {
 
     private val builder = new ReachabilityInfoBuilder(version)
@@ -763,6 +772,11 @@ object Infos {
           builder.maybeAddReferencedClass(methodName.resultTypeRef)
           methodName.paramTypeRefs.foreach(builder.maybeAddReferencedClass)
           traverse(witExport.methodDef.body.get)
+
+        case topLevelWasmExport: TopLevelWasmMethodExportDef =>
+          builder.addMethodCalledStatically(enclosingClass,
+              NamespacedMethodName(MemberNamespace.PublicStatic,
+                  topLevelWasmExport.methodName))
       }
 
       val res = builder.result()
@@ -887,9 +901,6 @@ object Infos {
     override def traverse(tree: Tree): Unit = {
       builder.maybeAddReferencedClass(tree.tpe)
 
-      if (registerJSInterop)
-        checkJSInterop(tree)
-
       tree match {
         /* Do not call super.traverse() so that fields are not also marked as
          * read.
@@ -902,6 +913,7 @@ object Infos {
             case SelectStatic(field) =>
               builder.addStaticFieldWritten(field.name)
             case JSPrivateSelect(qualifier, field) =>
+              builder.addUsedJSInterop()
               builder.addStaticallyReferencedClass(field.name.className) // for the private name of the field
               builder.addFieldWritten(field.name)
               traverse(qualifier)
@@ -914,6 +926,8 @@ object Infos {
          * traversing its body.
          */
         case Closure(flags, _, _, _, _, body, captureValues) =>
+          if (!flags.typed)
+            builder.addUsedJSInterop()
           if (flags.async)
             builder.addUsedAsync()
 
@@ -967,6 +981,7 @@ object Infos {
             case SelectStatic(field) =>
               builder.addStaticFieldRead(field.name)
             case SelectJSNativeMember(className, member) =>
+              builder.addUsedJSInterop()
               builder.addJSNativeMemberUsed(className, member.name)
 
             case Apply(flags, receiver, method, _) =>
@@ -979,7 +994,10 @@ object Infos {
               val namespace = MemberNamespace.forStaticCall(flags)
               builder.addMethodCalledStatically(className,
                   NamespacedMethodName(namespace, method.name))
+            case ApplyWasmImport(className, method, _) =>
+              builder.addWasmImportedMemberUsed(className, method.name)
             case ApplyDynamicImport(flags, className, method, _) =>
+              builder.addUsedJSInterop()
               val namespace = MemberNamespace.forStaticCall(flags)
               builder.addMethodCalledDynamicImport(className,
                   NamespacedMethodName(namespace, method.name))
@@ -1061,31 +1079,40 @@ object Infos {
               builder.addAccessedClassClass()
 
             case JSPrivateSelect(_, field) =>
+              builder.addUsedJSInterop()
               builder.addStaticallyReferencedClass(field.name.className) // for the private name of the field
               builder.addFieldRead(field.name)
 
             case JSNewTarget() =>
+              builder.addUsedJSInterop()
               builder.addAccessNewTarget()
 
             case JSImportMeta() =>
+              builder.addUsedJSInterop()
               builder.addAccessImportMeta()
 
-            case JSBinaryOp(JSBinaryOp.**, _, _) =>
-              builder.addUsedExponentOperator()
+            case JSBinaryOp(op, _, _) =>
+              builder.addUsedJSInterop()
+              if (op == JSBinaryOp.**)
+                builder.addUsedExponentOperator()
 
             case JSAwait(_) =>
+              builder.addUsedJSInterop()
               if (!inAsync) {
                 builder.addUsedAsync()
                 builder.addUsedOrphanAwait()
               }
 
             case LoadJSConstructor(className) =>
+              builder.addUsedJSInterop()
               builder.addInstantiatedClass(className)
 
             case LoadJSModule(className) =>
+              builder.addUsedJSInterop()
               builder.addAccessedModule(className)
 
             case CreateJSClass(className, _) =>
+              builder.addUsedJSInterop()
               builder.addInstantiatedClass(className)
 
             case VarDef(_, _, vtpe, _, _) =>
@@ -1097,6 +1124,12 @@ object Infos {
             case linkTimeProperty: LinkTimeProperty =>
               builder.addReferencedLinkTimeProperty(linkTimeProperty)
 
+            case _:JSNew | _:JSSelect | _:JSFunctionApply | _:JSMethodApply |
+                _:JSDelete | _:JSUnaryOp | _:JSArrayConstr | _:JSObjectConstr |
+                _:JSGlobalRef | _:JSTypeOfGlobalRef | _:JSSuperSelect |
+                _:JSSuperMethodCall | _:JSSuperConstructorCall | _:JSImportCall =>
+              builder.addUsedJSInterop()
+
             case _ =>
           }
 
@@ -1104,20 +1137,5 @@ object Infos {
       }
     }
 
-    private def checkJSInterop(tree: Tree): Unit = {
-      tree match {
-        case _:JSNew | _:JSSelect | _:JSFunctionApply | _:JSMethodApply |
-            _:JSImportCall | _:JSImportMeta | _:LoadJSConstructor |
-            _:LoadJSModule | _:SelectJSNativeMember | _:JSDelete |
-            _:JSUnaryOp | _:JSBinaryOp | _:JSArrayConstr | _:JSObjectConstr |
-            _:JSGlobalRef | _:JSTypeOfGlobalRef | _:CreateJSClass |
-            _:JSPrivateSelect | _:JSSuperSelect | _:JSSuperMethodCall |
-            _:JSNewTarget | _:JSSuperConstructorCall =>
-          builder.addJSInteropUsage(tree)
-        case closure: Closure if !closure.flags.typed =>
-          builder.addJSInteropUsage(tree)
-        case _ =>
-      }
-    }
   }
 }

@@ -14,7 +14,7 @@ package java.lang
 
 import scala.scalajs.LinkingInfo
 import scala.scalajs.LinkingInfo.moduleKind
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmModule, WasmComponent}
 
 /* We need a constructor to create SingleThread in the companion object, but
  * we don't want user code doing a 'new Thread()' to link, because that could
@@ -40,7 +40,7 @@ class Thread private (dummy: Unit) extends Runnable {
     this.name
 
   def getStackTrace(): Array[StackTraceElement] = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
       new Array[StackTraceElement](0)
     } {
       StackTrace.getCurrentStackTrace()

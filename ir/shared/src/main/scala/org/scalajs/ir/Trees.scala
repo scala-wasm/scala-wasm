@@ -341,6 +341,19 @@ object Trees {
       val tpe: Type)(implicit val pos: Position)
       extends Tree
 
+  /** Apply a Wasm imported method.
+   *
+   *  The pair `(className, method)` must refer to a `WasmImportedMethodDef`.
+   *
+   *  This is a separate node from `ApplyStatic` because of different calling
+   *  conventions. Moreover, we reserve `ApplyStatic` for targets whose body
+   *  is defined in the IR.
+   */
+  sealed case class ApplyWasmImport(className: ClassName,
+      method: MethodIdent, args: List[Tree])(
+      val tpe: Type)(implicit val pos: Position)
+      extends Tree
+
   /** Apply a static method via dynamic import. */
   sealed case class ApplyDynamicImport(flags: ApplyFlags, className: ClassName,
       method: MethodIdent, args: List[Tree])(
@@ -473,6 +486,9 @@ object Trees {
    *
    *  `Clone` and `WrapAsThrowable` are side-effect-free but not pure.
    *
+   *  `ToString` can call arbitrary user code in the general case, which can
+   *  cause arbitrary side effects.
+   *
    *  Otherwise, unary operations preserve pureness.
    */
   sealed case class UnaryOp(op: UnaryOp.Code, lhs: Tree)(
@@ -549,16 +565,62 @@ object Trees {
     // Bool to int, introduced in 1.22
     final val BoolToInt = 39
 
+    // Math operations, introduced in 1.23 (common subset of ES 5.1, Wasm 3.0 and JDK 25)
+    final val Float_abs = 40
+    final val Double_abs = 41
+    final val Double_floor = 42
+    final val Double_ceil = 43
+    final val Double_sqrt = 44
+
+    // Arbitrary ToString, introduced in 1.23
+
+    /** Converts the argument to a string.
+     *
+     *  `any -> string`.
+     *
+     *  The semantics of the conversion are as follows, depending on the type
+     *  of `lhsValue` (the result of evaluating the argument `lhs`):
+     *
+     *  - If it is a `char`, return a string of length 1 with that char value.
+     *  - If it is a `byte`, `short`, `int` or `long`, return the string
+     *    representation in base 10 of its signed interpretation.
+     *  - If it is a `float` or `double`, return its string representation as defined by
+     *    [[https://262.ecma-international.org/#sec-numeric-types-number-tostring `Number::toString`]]`(lhsValue, 10)`.
+     *  - If it is `null`, `undefined`, `true` or `false`, return
+     *    `"null"`, `"undefined"`, `"true"` or `"false"`, respectively.
+     *  - If it is a `string`, return `lhsValue` itself.
+     *  - If it is a Scala object, call its `toString():jl.String` method
+     *    and return its result (if its result is `null`, return `"null"`).
+     *  - If it is a JavaScript `bigint`, return its string representation in base 10.
+     *  - If it is a JavaScript `symbol`, return
+     *    [[https://262.ecma-international.org/#sec-symboldescriptivestring `SymbolDescriptiveString`]]`(lhsValue)`.
+     *  - If it is a JavaScript Object, return
+     *    [[https://262.ecma-international.org/#sec-tostring `ToString`]]`(lhsValue)`.
+     *  - Otherwise, it must be an unknown type of JavaScript value, from a future
+     *    version of ECMAScript. The result is left unspecified in the current
+     *    version of the IR.
+     */
+    final val ToString = 45
+
     def isClassOp(op: Code): Boolean =
       op >= Class_name && op <= Class_superClass
 
     def isPureOp(op: Code): Boolean = (op: @switch) match {
-      case CheckNotNull | Clone | WrapAsThrowable | Throw => false
-      case _                                              => true
+      case CheckNotNull | Clone | WrapAsThrowable | Throw | ToString => false
+      case _                                                         => true
     }
 
-    def isSideEffectFreeOp(op: Code): Boolean =
-      op != CheckNotNull && op != Throw
+    def isSideEffectFreeOp(op: Code): Boolean = (op: @switch) match {
+      case CheckNotNull | Throw | ToString => false
+      case _                               => true
+    }
+
+    /** Is an argument of the given type known to have a pure `ToString` conversion? */
+    def hasPureToString(argType: Type): Boolean = argType match {
+      case _: PrimType          => true
+      case ClassType(cls, _, _) => HijackedClasses.contains(cls) // notably, jl.String itself
+      case _                    => false
+    }
 
     def resultTypeOf(op: Code, argType: Type): Type = (op: @switch) match {
       case Boolean_! | Class_isPrimitive | Class_isInterface | Class_isArray =>
@@ -575,13 +637,14 @@ object Trees {
         IntType
       case IntToLong | DoubleToLong | Double_toBits | UnsignedIntToLong =>
         LongType
-      case DoubleToFloat | LongToFloat | Float_fromBits =>
+      case DoubleToFloat | LongToFloat | Float_fromBits | Float_abs =>
         FloatType
-      case IntToDouble | LongToDouble | FloatToDouble | Double_fromBits =>
+      case IntToDouble | LongToDouble | FloatToDouble | Double_fromBits |
+          Double_abs | Double_floor | Double_ceil | Double_sqrt =>
         DoubleType
       case CheckNotNull | Clone =>
         argType.toNonNullable
-      case Class_name =>
+      case Class_name | ToString =>
         StringType
       case Class_componentType | Class_superClass | GetClass =>
         ClassType(ClassClass, nullable = true, exact = true)
@@ -731,6 +794,12 @@ object Trees {
     final val Long_unsigned_> = 73
     final val Long_unsigned_>= = 74
 
+    // Math operations, introduced in 1.23 (common subset of ES 5.1, Wasm 3.0 and JDK 25)
+    final val Float_min = 75
+    final val Float_max = 76
+    final val Double_min = 77
+    final val Double_max = 78
+
     def isClassOp(op: Code): Boolean =
       op >= Class_isInstance && op <= Class_newArray
 
@@ -754,9 +823,9 @@ object Trees {
           Long_| | Long_& | Long_^ | Long_<< | Long_>>> | Long_>> |
           Long_unsigned_/ | Long_unsigned_% =>
         LongType
-      case Float_+ | Float_- | Float_* | Float_/ | Float_% =>
+      case Float_+ | Float_- | Float_* | Float_/ | Float_% | Float_min | Float_max =>
         FloatType
-      case Double_+ | Double_- | Double_* | Double_/ | Double_% =>
+      case Double_+ | Double_- | Double_* | Double_/ | Double_% | Double_min | Double_max =>
         DoubleType
       case String_charAt =>
         CharType
@@ -1491,7 +1560,7 @@ object Trees {
       val methods: List[MethodDef],
       val jsConstructor: Option[JSConstructorDef],
       val jsMethodProps: List[JSMethodPropDef],
-      val jsNativeMembers: List[JSNativeMemberDef],
+      val topLevelImportDefs: List[TopLevelImportDef],
       /** WIT type definition represented by this class.
        *
        *  Named types (record, variant, enum, flags, resource) and Scala
@@ -1523,17 +1592,17 @@ object Trees {
         methods: List[MethodDef],
         jsConstructor: Option[JSConstructorDef],
         jsMethodProps: List[JSMethodPropDef],
-        jsNativeMembers: List[JSNativeMemberDef],
-        witTypeDef: Option[WitTypeDef],
+        topLevelImportDefs: List[TopLevelImportDef],
+        witTypeDef: Option[WitTypeDef] = None,
         witAliases: List[WitAliasDef] = Nil,
-        witNativeMembers: List[WitNativeMemberDef],
+        witNativeMembers: List[WitNativeMemberDef] = Nil,
         topLevelExportDefs: List[TopLevelExportDef]
     )(
         optimizerHints: OptimizerHints)(
         implicit pos: Position): ClassDef = {
       new ClassDef(name, originalName, kind, jsClassCaptures, superClass,
           interfaces, jsSuperClass, jsNativeLoadSpec, fields, methods,
-          jsConstructor, jsMethodProps, jsNativeMembers, witTypeDef, witAliases,
+          jsConstructor, jsMethodProps, topLevelImportDefs, witTypeDef, witAliases,
           witNativeMembers, topLevelExportDefs)(
           optimizerHints)
     }
@@ -1604,10 +1673,27 @@ object Trees {
       implicit val pos: Position)
       extends JSMethodPropDef
 
+  sealed abstract class TopLevelImportDef extends IRNode {
+    val flags: MemberFlags
+  }
+
   sealed case class JSNativeMemberDef(flags: MemberFlags, name: MethodIdent,
       jsNativeLoadSpec: JSNativeLoadSpec)(
       implicit val pos: Position)
-      extends MemberDef
+      extends TopLevelImportDef
+
+  /** Definition of an `@scala.scalajs.wasm.annotation.WasmImport def`.
+   *
+   *  The namespace must be `PublicStatic`.
+   *
+   *  Refer to the API documentation of `@WasmImport` for requirements and
+   *  the calling convention.
+   */
+  sealed case class WasmImportedMethodDef(
+      flags: MemberFlags, name: MethodIdent, args: List[ParamDef], resultType: Type,
+      moduleName: String, functionName: String)(
+      implicit val pos: Position)
+      extends TopLevelImportDef
 
   sealed case class WitNativeMemberDef(flags: MemberFlags,
       scope: WitScope, name: WitFunctionName,
@@ -1675,13 +1761,15 @@ object Trees {
         val StringLiteral(name) = propName: @unchecked // unchecked is needed for Scala 3.2+
         name
 
-      case TopLevelFieldExportDef(_, name, _) => name
-      case WitExportDef(scope, name, _, _)    =>
+      case TopLevelFieldExportDef(_, name, _)      => name
+      case TopLevelWasmMethodExportDef(_, name, _) => name
+      case WitExportDef(scope, name, _, _)         =>
         WitScope.exportName(scope, WitFunctionName.wasmName(name))
     }
 
+    val isWasmExport = this.isInstanceOf[TopLevelWasmMethodExportDef]
     val isWitExport = this.isInstanceOf[WitExportDef]
-    require(isWitExport || isValidTopLevelExportName(topLevelExportName),
+    require(isWasmExport || isWitExport || isValidTopLevelExportName(topLevelExportName),
         s"`$topLevelExportName` is not a valid top-level export name")
   }
 
@@ -1725,6 +1813,19 @@ object Trees {
       extends TopLevelExportDef {
     override def moduleID = DefaultModuleID
   }
+
+  /** Top-level export for an `@scala.scalajs.wasm.annotation.WasmExport def`.
+   *
+   *  The `methodName` must refer a `PublicStatic` method in the enclosing
+   *  class.
+   *
+   *  Refer to the API documentation of `@WasmExport` for requirements and
+   *  the calling convention.
+   */
+  sealed case class TopLevelWasmMethodExportDef(
+      moduleID: String, exportName: String, methodName: MethodName)(
+      implicit val pos: Position)
+      extends TopLevelExportDef
 
   // Miscellaneous
 

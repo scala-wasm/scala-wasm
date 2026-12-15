@@ -20,14 +20,25 @@ import org.scalajs.ir.Types._
 import org.scalajs.ir.WellKnownNames._
 import org.scalajs.ir.{ClassKind, Traversers}
 
+import org.scalajs.linker.interface.ModuleKind
 import org.scalajs.linker.standard.{CoreSpec, LinkedClass, LinkedTopLevelExport}
 
 import EmbeddedConstants._
 import WasmContext._
+import ClassInfo.ConcreteMethodInfo
 
 object Preprocessor {
-  def preprocess(coreSpec: CoreSpec, coreLib: CoreWasmLib,
-      classes: List[LinkedClass], tles: List[LinkedTopLevelExport]): WasmContext = {
+  final class Result(
+      val witAliases: Map[(org.scalajs.ir.WitScope, String),
+          org.scalajs.ir.WasmInterfaceTypes.ValType],
+      val classInfos: Map[ClassName, ClassInfo],
+      val reflectiveProxies: Map[MethodName, Int],
+      val privateJSFields: Map[FieldName, String],
+      val itablesLength: Int
+  )
+
+  def preprocess(coreSpec: CoreSpec, classes: List[LinkedClass],
+      tles: List[LinkedTopLevelExport]): Result = {
     val staticFieldMirrors = computeStaticFieldMirrors(tles)
     val privateJSFields = computePrivateJSFields(classes)
 
@@ -39,13 +50,12 @@ object Preprocessor {
     val (itableBucketCount, itableBucketAssignments) =
       computeItableBuckets(classes)
 
-    val aliasMap = WitAliasResolution.collectAliases(classes)
-
     val classInfosBuilder = mutable.HashMap.empty[ClassName, ClassInfo]
     val definedReflectiveProxyNames = mutable.HashSet.empty[MethodName]
 
     for (clazz <- classes) {
       val classInfo = preprocess(
+        coreSpec,
         clazz,
         staticFieldMirrors.getOrElse(clazz.className, Map.empty),
         specialInstanceTypes.getOrElse(clazz.className, 0),
@@ -67,8 +77,8 @@ object Preprocessor {
     // sort for stability
     val reflectiveProxyIDs = definedReflectiveProxyNames.toList.sorted.zipWithIndex.toMap
 
-    new WasmContext(coreSpec, coreLib, classInfos, reflectiveProxyIDs,
-        privateJSFields, itableBucketCount, aliasMap)
+    new Result(WitAliasResolution.collectAliases(classes), classInfos, reflectiveProxyIDs,
+        privateJSFields, itableBucketCount)
   }
 
   private def computeStaticFieldMirrors(
@@ -135,6 +145,7 @@ object Preprocessor {
   }
 
   private def preprocess(
+      coreSpec: CoreSpec,
       clazz: LinkedClass,
       staticFieldMirrors: Map[FieldName, List[String]],
       specialInstanceTypes: Int,
@@ -177,6 +188,27 @@ object Preprocessor {
      * in the program, so that is not *optimal*, but it is correct.
      */
     val hasRuntimeTypeInfo = clazz.hasRuntimeTypeInfo || clazz.hasInstanceTests
+
+    // The closest class in the ancestry that needs it own prototype (can be this class)
+    val jsPrototypeHolder: Option[ClassName] = {
+      if (!kind.isClass || !clazz.hasInstances ||
+          !coreSpec.wasmFeatures.experimentalUseCustomDescriptors ||
+          coreSpec.moduleKind != ModuleKind.ESModule) {
+        None
+      } else {
+        val holder = {
+          if (clazz.exportedMembers.nonEmpty ||
+              className == ObjectClass || className == ThrowableClass) {
+            className
+          } else {
+            superClass.get.jsPrototypeHolder.getOrElse {
+              throw new AssertionError(s"No JS prototype holder found for ${className.nameString}")
+            }
+          }
+        }
+        Some(holder)
+      }
+    }
 
     val resolvedMethodInfos: Map[MethodName, ConcreteMethodInfo] = {
       if (kind.isClass || kind == ClassKind.HijackedClass) {
@@ -225,6 +257,21 @@ object Preprocessor {
       }
     }
 
+    val (jsNativeMembers, wasmImportedMembers) = if (clazz.topLevelImportDefs.isEmpty) {
+      // fast path
+      (Map.empty[MethodName, JSNativeLoadSpec], Map.empty[MethodName, WasmImportedMethodDef])
+    } else {
+      val jsNativeMembersBuilder = Map.newBuilder[MethodName, JSNativeLoadSpec]
+      val wasmImportedMembersBuilder = Map.newBuilder[MethodName, WasmImportedMethodDef]
+      clazz.topLevelImportDefs.foreach {
+        case JSNativeMemberDef(_, name, loadSpec) =>
+          jsNativeMembersBuilder += name.name -> loadSpec
+        case m: WasmImportedMethodDef =>
+          wasmImportedMembersBuilder += m.name.name -> m
+      }
+      (jsNativeMembersBuilder.result(), wasmImportedMembersBuilder.result())
+    }
+
     new ClassInfo(
       className,
       kind,
@@ -233,9 +280,11 @@ object Preprocessor {
       clazz.hasInstances,
       !clazz.hasDirectInstances,
       hasRuntimeTypeInfo,
+      jsPrototypeHolder,
       clazz.jsNativeLoadSpec,
-      clazz.jsNativeMembers.map(m => m.name.name -> m.jsNativeLoadSpec).toMap,
+      jsNativeMembers,
       clazz.witTypeDef,
+      wasmImportedMembers,
       staticFieldMirrors,
       specialInstanceTypes,
       resolvedMethodInfos,
@@ -283,8 +332,6 @@ object Preprocessor {
       tle.tree match {
         case TopLevelMethodExportDef(_, jsMethodDef) =>
           traverseJSMethodPropDef(jsMethodDef)
-        case WitExportDef(_, _, methodDef, _) =>
-          methodDef.body.foreach(traverse)
         case _ =>
           ()
       }

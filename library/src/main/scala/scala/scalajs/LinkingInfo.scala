@@ -449,8 +449,12 @@ object LinkingInfo {
      */
     final val CommonJSModule = 3
 
-    /** A minimal Wasm module. */
-    final val MinimalWasmModule = 4
+    /** A WebAssembly module with Wasm import/export interop.
+     *
+     *  The resulting module has no JS interop, but can be run in any Wasm
+     *  engine.
+     */
+    final val WasmModule = 4
 
     /** A Wasm Component in the Component Model. */
     final val WasmComponent = 5

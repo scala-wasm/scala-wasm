@@ -80,7 +80,7 @@ private final class IRChecker(linkTimeProperties: LinkTimeProperties,
           // TODO
 
         case _:TopLevelJSClassExportDef | _:TopLevelModuleExportDef |
-            _:TopLevelFieldExportDef =>
+            _:TopLevelFieldExportDef | _:TopLevelWasmMethodExportDef =>
       }
     }
   }
@@ -489,6 +489,9 @@ private final class IRChecker(linkTimeProperties: LinkTimeProperties,
       case ApplyStatic(_, className, MethodIdent(method), args) =>
         checkApplyGeneric(className, method, args, tree.tpe, isStatic = true)
 
+      case ApplyWasmImport(className, MethodIdent(method), args) =>
+        checkApplyGeneric(className, method, args, tree.tpe, isStatic = true)
+
       case ApplyDynamicImport(_, className, MethodIdent(method), args) =>
         checkApplyGeneric(className, method, args, AnyType, isStatic = true)
 
@@ -562,13 +565,14 @@ private final class IRChecker(linkTimeProperties: LinkTimeProperties,
           case LongToInt | LongToDouble | LongToFloat | Double_fromBits |
               Long_clz =>
             LongType
-          case FloatToDouble | Float_toBits =>
+          case FloatToDouble | Float_toBits | Float_abs =>
             FloatType
-          case DoubleToInt | DoubleToFloat | DoubleToLong | Double_toBits =>
+          case DoubleToInt | DoubleToFloat | DoubleToLong | Double_toBits |
+              Double_abs | Double_floor | Double_ceil | Double_sqrt =>
             DoubleType
           case String_length =>
             StringType
-          case IdentityHashCode | WrapAsThrowable | Throw =>
+          case IdentityHashCode | WrapAsThrowable | Throw | ToString =>
             AnyType
           case Class_name | Class_isPrimitive | Class_isInterface |
               Class_isArray | Class_componentType | Class_superClass =>
@@ -585,7 +589,7 @@ private final class IRChecker(linkTimeProperties: LinkTimeProperties,
       case BinaryOp(op, lhs, rhs) =>
         import BinaryOp._
         val expectedLhsType = (op: @switch) match {
-          case === | !== | String_+ =>
+          case === | !== =>
             AnyType
           case Boolean_== | Boolean_!= | Boolean_| | Boolean_& =>
             BooleanType
@@ -601,13 +605,14 @@ private final class IRChecker(linkTimeProperties: LinkTimeProperties,
               Long_unsigned_/ | Long_unsigned_% |
               Long_unsigned_< | Long_unsigned_<= | Long_unsigned_> | Long_unsigned_>= =>
             LongType
-          case Float_+ | Float_- | Float_* | Float_/ | Float_% =>
+          case Float_+ | Float_- | Float_* | Float_/ | Float_% | Float_min | Float_max =>
             FloatType
           case Double_+ | Double_- | Double_* | Double_/ | Double_% |
               Double_== | Double_!= |
-              Double_< | Double_<= | Double_> | Double_>= =>
+              Double_< | Double_<= | Double_> | Double_>= |
+              Double_min | Double_max =>
             DoubleType
-          case String_charAt =>
+          case String_+ | String_charAt =>
             StringType
           case Class_isInstance | Class_isAssignableFrom | Class_cast |
               Class_newArray =>
@@ -993,7 +998,7 @@ private final class IRChecker(linkTimeProperties: LinkTimeProperties,
           classDef.hasInstances,
           classDef.jsNativeLoadSpec,
           CheckedClass.checkedFieldsOf(classDef),
-          classDef.jsNativeMembers.map(_.name.name).toSet)
+          CheckedClass.jsNativeMembersOf(classDef))
     }
 
     def lookupField(name: FieldName): Option[CheckedField] =
@@ -1012,6 +1017,12 @@ private final class IRChecker(linkTimeProperties: LinkTimeProperties,
         case FieldDef(flags, FieldIdent(name), _, tpe) =>
           new CheckedField(flags, name, tpe)
       }
+    }
+
+    private def jsNativeMembersOf(classDef: LinkedClass): Set[MethodName] = {
+      classDef.topLevelImportDefs.collect {
+        case JSNativeMemberDef(_, name, _) => name.name
+      }.toSet
     }
   }
 

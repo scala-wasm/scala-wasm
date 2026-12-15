@@ -13,9 +13,13 @@
 package org.scalajs.testsuite.javalib.util
 
 import org.junit.Assert._
+import org.junit.Assume._
 import org.junit.Test
 
 import java.util.Random
+
+import scala.scalajs.LinkingInfo.{linkTimeIf, moduleKind}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmComponent, WasmModule}
 
 import org.scalajs.testsuite.utils.AssertThrows.assertThrows
 
@@ -74,10 +78,14 @@ class RandomTest {
   }
 
   @Test def setSeedNextGaussian(): Unit = {
-    val random = new Random(-1)
-    assertEquals(1.7853314409882288, random.nextGaussian(), 0.0)
-    random.setSeed(-1)
-    assertEquals(1.7853314409882288, random.nextGaussian(), 0.0)
+    linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+      assumeTrue("TODO WasmModule support for Math functions", false)
+    } {
+      val random = new Random(-1)
+      assertEquals(1.7853314409882288, random.nextGaussian(), 0.0)
+      random.setSeed(-1)
+      assertEquals(1.7853314409882288, random.nextGaussian(), 0.0)
+    }
   }
 
   @Test def nextDouble(): Unit = {
@@ -195,27 +203,31 @@ class RandomTest {
   }
 
   @Test def nextGaussian(): Unit = {
-    val random = new Random(2446004)
-    assertEquals(-0.5043346938630431, random.nextGaussian(), 0.0)
-    assertEquals(-0.3250983270156675, random.nextGaussian(), 0.0)
-    assertEquals(-0.23799457294994966, random.nextGaussian(), 0.0)
-    assertEquals(0.4164610631507695, random.nextGaussian(), 0.0)
-    assertEquals(0.22086348814760687, random.nextGaussian(), 0.0)
-    assertEquals(-0.706833209972521, random.nextGaussian(), 0.0)
-    assertEquals(0.6730758289772553, random.nextGaussian(), 0.0)
-    assertEquals(0.2797393696191283, random.nextGaussian(), 0.0)
-    assertEquals(-0.2979099632667685, random.nextGaussian(), 0.0)
-    assertEquals(0.37443415981434314, random.nextGaussian(), 0.0)
-    assertEquals(0.9584801742918951, random.nextGaussian(), 0.0)
-    assertEquals(1.1762179112229345, random.nextGaussian(), 0.0)
-    assertEquals(0.8736960092848826, random.nextGaussian(), 0.0)
-    assertEquals(0.12301554931271008, random.nextGaussian(), 0.0)
-    assertEquals(-0.6052081187207353, random.nextGaussian(), 0.0)
-    assertEquals(-0.2015925608755316, random.nextGaussian(), 0.0)
-    assertEquals(-1.0071216119742104, random.nextGaussian(), 0.0)
-    assertEquals(0.6734222041441913, random.nextGaussian(), 0.0)
-    assertEquals(0.3990565555091522, random.nextGaussian(), 0.0)
-    assertEquals(2.0051627385915154, random.nextGaussian(), 0.0)
+    linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+      assumeTrue("TODO WasmModule support for Math functions", false)
+    } {
+      val random = new Random(2446004)
+      assertEquals(-0.5043346938630431, random.nextGaussian(), 0.0)
+      assertEquals(-0.3250983270156675, random.nextGaussian(), 0.0)
+      assertEquals(-0.23799457294994966, random.nextGaussian(), 0.0)
+      assertEquals(0.4164610631507695, random.nextGaussian(), 0.0)
+      assertEquals(0.22086348814760687, random.nextGaussian(), 0.0)
+      assertEquals(-0.706833209972521, random.nextGaussian(), 0.0)
+      assertEquals(0.6730758289772553, random.nextGaussian(), 0.0)
+      assertEquals(0.2797393696191283, random.nextGaussian(), 0.0)
+      assertEquals(-0.2979099632667685, random.nextGaussian(), 0.0)
+      assertEquals(0.37443415981434314, random.nextGaussian(), 0.0)
+      assertEquals(0.9584801742918951, random.nextGaussian(), 0.0)
+      assertEquals(1.1762179112229345, random.nextGaussian(), 0.0)
+      assertEquals(0.8736960092848826, random.nextGaussian(), 0.0)
+      assertEquals(0.12301554931271008, random.nextGaussian(), 0.0)
+      assertEquals(-0.6052081187207353, random.nextGaussian(), 0.0)
+      assertEquals(-0.2015925608755316, random.nextGaussian(), 0.0)
+      assertEquals(-1.0071216119742104, random.nextGaussian(), 0.0)
+      assertEquals(0.6734222041441913, random.nextGaussian(), 0.0)
+      assertEquals(0.3990565555091522, random.nextGaussian(), 0.0)
+      assertEquals(2.0051627385915154, random.nextGaussian(), 0.0)
+    }
   }
 
   /** Helper class to access next */

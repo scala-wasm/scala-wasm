@@ -56,18 +56,7 @@ final class Analyzer(config: CommonPhaseConfig, initial: Boolean,
 
   private val linkTimeProperties = LinkTimeProperties.fromCoreSpec(config.coreSpec)
 
-  private val infoLoader: InfoLoader = {
-    /* We only ask the InfoLoader to register JS interop if we actually need to
-     * report errors for them. Otherwise, it is too expensive.
-     */
-    val registerJSInterop = config.coreSpec.moduleKind match {
-      case ModuleKind.MinimalWasmModule => true
-      case ModuleKind.WasmComponent     => true
-      case _                            => false
-    }
-
-    new InfoLoader(irLoader, checkIRFor, linkTimeProperties, registerJSInterop)
-  }
+  private val infoLoader = new InfoLoader(irLoader, checkIRFor, linkTimeProperties)
 
   def computeReachability(moduleInitializers: Seq[ModuleInitializer],
       symbolRequirements: SymbolRequirement, logger: Logger)(
@@ -129,6 +118,9 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
   private val checkAbstractReachability = initial
 
   private val isNoModule = config.coreSpec.moduleKind == ModuleKind.NoModule
+  private val isWasmModule = config.coreSpec.moduleKind == ModuleKind.WasmModule
+  private val isWasmComponent = config.coreSpec.moduleKind == ModuleKind.WasmComponent
+  private val hasJSInterop = !isWasmModule && !isWasmComponent
 
   private val workTracker: WorkTracker = new WorkTracker
   private[this] val classLoader: ClassLoader = new ClassLoader
@@ -585,6 +577,9 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
       if (nonExistent)
         _errors ::= MissingClass(this, from)
 
+      if (!hasJSInterop && kind.isJSType)
+        _errors ::= JSTypeInWasmWithoutJS(this, from)
+
       _linkedFrom ::= from
     }
 
@@ -741,6 +736,9 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
         data.witAliases.foreach(followReachabilityInfo(_, moduleUnit))
       }
     }
+
+    private[this] val _wasmImportedMembersUsed: mutable.Map[MethodName, Unit] = emptyThreadSafeMap
+    def wasmImportedMembersUsed: scala.collection.Set[MethodName] = _wasmImportedMembersUsed.keySet
 
     val jsNativeLoadSpec: Option[JSNativeLoadSpec] = data.jsNativeLoadSpec
 
@@ -1278,7 +1276,7 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
           }
 
           // Reach exported members
-          if (!isJSClass) {
+          if (!isJSClass && hasJSInterop) {
             for (reachabilityInfo <- data.jsMethodProps)
               followReachabilityInfo(reachabilityInfo, this)(FromExports)
           }
@@ -1396,6 +1394,15 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
       }
     }
 
+    def useWasmImportedMember(name: MethodName)(implicit from: From): Unit = {
+      if (!isWasmModule)
+        _errors ::= WasmImportWithoutWasmModule(from)
+      else if (data.wasmImportedMembers.contains(name))
+        _wasmImportedMembersUsed.update(name, ())
+      else
+        _errors ::= MissingWasmImportedMember(this, name, from)
+    }
+
     private def referenceFieldClasses(fieldName: FieldName)(implicit from: From): Unit = {
       assert(isInstantiated)
 
@@ -1455,11 +1462,6 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
     def needsDesugaring: Boolean =
       (data.globalFlags & ReachabilityInfo.FlagNeedsDesugaring) != 0
 
-    private val usedJSInPureWasm: Boolean =
-      (data.globalFlags & ReachabilityInfo.FlagUsedJSInPureWasm) != 0
-
-    private val jsInteropUsages: Array[(ir.Position, String)] = data.jsInteropUsages
-
     /** Throws MatchError if `!isDefaultBridge`. */
     def defaultBridgeTarget: ClassName = (syntheticKind: @unchecked) match {
       case MethodSyntheticKind.DefaultBridge(target) => target
@@ -1473,9 +1475,6 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
 
       _calledFrom ::= from
       if (!_isReachable.getAndSet(true)) {
-        if (usedJSInPureWasm)
-          _errors ::= JSInteropInPureWasm(jsInteropUsages, from)
-
         _isAbstractReachable.set(true)
         doReach()
       }
@@ -1485,9 +1484,6 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
       assert(namespace == MemberNamespace.Public)
 
       if (!_isAbstractReachable.getAndSet(true)) {
-        if (usedJSInPureWasm)
-          _errors ::= JSInteropInPureWasm(jsInteropUsages, from)
-
         checkExistent()
         _calledFrom ::= from
       }
@@ -1507,9 +1503,6 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
       _instantiatedSubclasses ::= inClass
 
       if (!_isReachable.getAndSet(true)) {
-        if (usedJSInPureWasm)
-          _errors ::= JSInteropInPureWasm(jsInteropUsages, from)
-
         _isAbstractReachable.set(true)
         doReach()
       }
@@ -1552,11 +1545,16 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
       (data.reachability.globalFlags & ReachabilityInfo.FlagNeedsDesugaring) != 0
 
     def reach(): Unit = {
-      if (isNoModule && !ir.Trees.JSGlobalRef.isValidJSGlobalRefName(exportName)) {
+      if (isNoModule && !data.isWasmExport && !data.isWitExport &&
+          !ir.Trees.JSGlobalRef.isValidJSGlobalRefName(exportName)) {
         _errors ::= InvalidTopLevelExportInScript(this)
       }
 
-      followReachabilityInfo(data.reachability, this)(FromExports)
+      if ((data.isWitExport && isWasmComponent) ||
+          (data.isWasmExport && isWasmModule) ||
+          (!data.isWasmExport && !data.isWitExport && hasJSInterop)) {
+        followReachabilityInfo(data.reachability, this)(FromExports)
+      }
     }
   }
 
@@ -1632,6 +1630,8 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
 
             case Infos.WasmWitNativeMemberReachable(methodName) =>
               clazz.useWasmWitNativeMember(methodName)
+            case Infos.WasmImportedMemberReachable(methodName) =>
+              clazz.useWasmImportedMember(methodName)
           }
         }
       }
@@ -1700,6 +1700,10 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
       if ((globalFlags & ReachabilityInfo.FlagUsedClassSuperClass) != 0) {
         _classSuperClassUsed.set(true)
       }
+
+      if (!hasJSInterop && (globalFlags & ReachabilityInfo.FlagUsedJSInterop) != 0) {
+        _errors ::= JSInteropInWasmWithoutJS(from)
+      }
     }
 
     if (data.referencedLinkTimeProperties.nonEmpty) {
@@ -1742,7 +1746,8 @@ private class AnalyzerRun(config: CommonPhaseConfig, initial: Boolean,
     new Infos.ClassInfo(className, ClassKind.Class, syntheticKind = None, nonExistent = true,
         superClass = superClass, interfaces = Nil, jsNativeLoadSpec = None,
         referencedFieldClasses = Map.empty, methods = methods,
-        jsNativeMembers = Map.empty, witTypeDef = None, witAliases = None,
+        jsNativeMembers = Map.empty, wasmImportedMembers = Set.empty,
+        witTypeDef = None, witAliases = None,
         witNativeMembers = Map.empty,
         jsMethodProps = Nil, topLevelExports = Nil)
   }

@@ -73,6 +73,7 @@ object Long {
    *    S. Doeraene and T. Schlatter,
    *    "64-bit Integer Division for the JavaScript Platform,"
    *    33rd IEEE Symposium on Computer Arithmetic (ARITH), Fulda, Germany, 2026.
+   *    https://arith2026.org/papers/64-bit%20Integer%20Division%20for%20the%20JavaScript%20Platform.pdf
    */
   private final class StringRadixInfo(val chunkLength: Int,
       val radixPowLength: Int, val mHat: scala.Double,
@@ -162,7 +163,7 @@ object Long {
   private def toStringImplWasm(i: scala.Long, radix: Int): String = {
     val negative = i < 0L
     val abs = Math.abs(i)
-    toStringWasmGenericImpl(abs, radix, negative)
+    IntegerLong.toStringWasmGenericImpl(abs, radix, negative)
   }
 
   // Must be called only with valid radix
@@ -201,7 +202,7 @@ object Long {
   // Must be called only with valid radix
   @noinline
   private def toUnsignedStringImplWasm(i: scala.Long, radix: Int): String =
-    toStringWasmGenericImpl(i, radix, false)
+    IntegerLong.toStringWasmGenericImpl(i, radix, false)
 
   // Must be called only with valid radix
   @noinline
@@ -237,15 +238,13 @@ object Long {
       (n | 0).asInstanceOf[Int]
     }
 
-    val TwoPow32 = (1L << 32).toDouble
-
     val radixInfo = StringRadixInfos(radix)
     val d = radixInfo.radixPowLength
     val mHat = radixInfo.mHat
     val paddingZeros = radixInfo.paddingZeros // string of exactly w '0's
 
     // initial approximation of the quotient and remainder
-    val aHat = Integer.toUnsignedDouble(hi) * TwoPow32 + Integer.toUnsignedDouble(lo)
+    val aHat = toUnsignedDouble(lo, hi)
     var qHat = Math.floor(aHat * mHat)
     var rHat = lo - d * unsignedSafeDoubleLo(qHat)
 
@@ -258,35 +257,6 @@ object Long {
     // build the result string
     val remStr = rHat.toString(radix)
     qHat.toString(radix) + paddingZeros.jsSubstring(remStr.length) + remStr
-  }
-
-  @inline
-  private def toStringWasmGenericImpl(value0: scala.Long, radix: scala.Int,
-      negative: scala.Boolean): String = {
-    if (value0 == 0L) {
-      "0"
-    } else {
-      val maxChars = 65 // worst case: sign + 64 base-2 digits
-      val buffer = new Array[Char](maxChars)
-      var pos = maxChars - 1
-      var value = value0
-      val longRadix = radix.toLong
-
-      while (value != 0L) {
-        val nextValue = Long.divideUnsigned(value, longRadix)
-        val digit = (value - longRadix * nextValue).toInt
-        buffer(pos) = ((if (digit < 10) '0'.toInt else 'a'.toInt - 10) + digit).toChar
-        pos -= 1
-        value = nextValue
-      }
-
-      if (negative) {
-        buffer(pos) = '-'
-        pos -= 1
-      }
-
-      new String(buffer, pos + 1, maxChars - pos - 1)
-    }
   }
 
   private def parseLongFail(s: String): Nothing =
@@ -493,18 +463,30 @@ object Long {
   @inline def hashCode(value: scala.Long): Int =
     value.toInt ^ (value >>> 32).toInt
 
-  // RuntimeLong intrinsic
   @inline def compare(x: scala.Long, y: scala.Long): scala.Int = {
-    if (x == y) 0
-    else if (x < y) -1
-    else 1
+    if (LinkingInfo.isWebAssembly) {
+      Boolean.toInt(x > y) - Boolean.toInt(x < y)
+    } else {
+      val xhi = (x >>> 32).toInt
+      val yhi = (y >>> 32).toInt
+      if (xhi == yhi)
+        Integer.compareUnsigned(x.toInt, y.toInt)
+      else
+        Integer.compare(xhi, yhi)
+    }
   }
 
-  // TODO RuntimeLong intrinsic?
   @inline def compareUnsigned(x: scala.Long, y: scala.Long): scala.Int = {
-    if (x == y) 0
-    else if (unsigned_<(x, y)) -1
-    else 1
+    if (LinkingInfo.isWebAssembly) {
+      Boolean.toInt(unsigned_>(x, y)) - Boolean.toInt(unsigned_<(x, y))
+    } else {
+      val xhi = (x >>> 32).toInt
+      val yhi = (y >>> 32).toInt
+      if (xhi == yhi)
+        Integer.compareUnsigned(x.toInt, y.toInt)
+      else
+        Integer.compareUnsigned(xhi, yhi)
+    }
   }
 
   @inline private[java] def unsigned_<(x: scala.Long, y: scala.Long): scala.Boolean =
@@ -518,6 +500,12 @@ object Long {
 
   @inline private[java] def unsigned_>=(x: scala.Long, y: scala.Long): scala.Boolean =
     (x ^ SignBit) >= (y ^ SignBit)
+
+  @inline private[java] def toUnsignedDouble(x: scala.Long): scala.Double =
+    toUnsignedDouble(x.toInt, (x >>> 32).toInt)
+
+  @inline private def toUnsignedDouble(lo: Int, hi: Int): scala.Double =
+    Integer.toUnsignedDouble(hi) * (1L << 32).toDouble + Integer.toUnsignedDouble(lo)
 
   @inline def divideUnsigned(dividend: scala.Long, divisor: scala.Long): scala.Long =
     throw new Error("stub") // body replaced by the compiler back-end

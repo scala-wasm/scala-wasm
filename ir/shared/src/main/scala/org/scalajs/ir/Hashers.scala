@@ -118,7 +118,7 @@ object Hashers {
       WitExportDef(moduleName, name, hashMethodDef(methodDef), signature)(tle.pos)
 
     case _:TopLevelFieldExportDef | _:TopLevelModuleExportDef |
-        _:TopLevelJSClassExportDef =>
+        _:TopLevelJSClassExportDef | _:TopLevelWasmMethodExportDef =>
       tle
   }
 
@@ -134,7 +134,7 @@ object Hashers {
     val newTopLevelExportDefs = topLevelExportDefs.map(hashTopLevelExportDef(_))
     ClassDef(name, originalName, kind, jsClassCaptures, superClass, interfaces,
         jsSuperClass, jsNativeLoadSpec, fields, newMethods, newJSConstructorDef,
-        newExportedMembers, jsNativeMembers, witTypeDef, witAliases, witNativeMembers,
+        newExportedMembers, topLevelImportDefs, witTypeDef, witAliases, witNativeMembers,
         newTopLevelExportDefs)(
         optimizerHints)
   }
@@ -309,6 +309,13 @@ object Hashers {
         case ApplyStatic(flags, className, method, args) =>
           mixTag(TagApplyStatic)
           mixInt(ApplyFlags.toBits(flags))
+          mixName(className)
+          mixMethodIdent(method)
+          mixTrees(args)
+          mixType(tree.tpe)
+
+        case ApplyWasmImport(className, method, args) =>
+          mixTag(TagApplyWasmImport)
           mixName(className)
           mixMethodIdent(method)
           mixTrees(args)

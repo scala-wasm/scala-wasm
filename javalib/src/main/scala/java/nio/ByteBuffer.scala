@@ -19,9 +19,7 @@ import scala.scalajs.js
 import scala.scalajs.js.typedarray._
 
 import scala.scalajs.LinkingInfo
-import scala.scalajs.LinkingInfo.ESVersion
-import scala.scalajs.LinkingInfo.moduleKind
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.{ESVersion, ModuleKind, moduleKind}
 
 object ByteBuffer {
   private final val HashSeed = -547316498 // "java.nio.ByteBuffer".##
@@ -34,9 +32,8 @@ object ByteBuffer {
   def allocateDirect(capacity: Int): ByteBuffer = {
     BoundsChecks.checkCapacity(capacity)
 
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      HeapByteBuffer.allocateDirect(capacity)
-    } {
+    LinkingInfo.linkTimeIf(
+        moduleKind != ModuleKind.WasmModule && moduleKind != ModuleKind.WasmComponent) {
       if (LinkingInfo.esVersion >= ESVersion.ES2015 ||
           js.typeOf(js.Dynamic.global.Int8Array) != "undefined") {
         TypedArrayByteBuffer.allocate(capacity)
@@ -48,6 +45,9 @@ object ByteBuffer {
          */
         HeapByteBuffer.allocateDirect(capacity)
       }
+    } {
+      // Same as above
+      HeapByteBuffer.allocateDirect(capacity)
     }
   }
 

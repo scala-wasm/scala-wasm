@@ -16,7 +16,7 @@ import org.junit.Test
 import org.junit.Assert._
 import org.junit.Assume._
 
-import java.lang.{Double => JDouble}
+import java.lang.{Double => JDouble, Float => JFloat}
 import java.lang.Math
 
 // Imported under different names for historical reasons
@@ -26,7 +26,13 @@ import org.scalajs.testsuite.utils.AssertExtensions.{assertExactEquals => assert
 import org.scalajs.testsuite.utils.AssertThrows.assertThrows
 import org.scalajs.testsuite.utils.Platform._
 
+import scala.scalajs.LinkingInfo.{linkTimeIf, moduleKind}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmComponent, WasmModule}
+
 class MathTest {
+
+  @noinline
+  private def hideFromOptimizer(x: Int): Int = x
 
   @Test def absInt(): Unit = {
     assertEquals(0, Math.abs(0))
@@ -51,114 +57,466 @@ class MathTest {
   }
 
   @Test def absFloat(): Unit = {
-    assertSameFloat(0.0f, Math.abs(0.0f))
-    assertSameFloat(0.0f, Math.abs(-0.0f))
-    assertSameFloat(42.156f, Math.abs(42.156f))
-    assertSameFloat(42.654f, Math.abs(-42.654f))
-    assertSameFloat(Float.PositiveInfinity, Math.abs(Float.PositiveInfinity))
-    assertSameFloat(Float.PositiveInfinity, Math.abs(Float.NegativeInfinity))
-    assertSameFloat(Float.NaN, Math.abs(Float.NaN))
+    @noinline def testNoinline(expected: Float, arg: Float): Unit =
+      assertSameFloat(expected, Math.abs(arg))
+
+    @inline def test(expected: Float, arg: Float): Unit = {
+      testNoinline(expected, arg)
+      assertSameFloat(expected, Math.abs(arg))
+    }
+
+    test(0.0f, 0.0f)
+    test(0.0f, -0.0f)
+    test(42.156f, 42.156f)
+    test(42.654f, -42.654f)
+    test(Float.PositiveInfinity, Float.PositiveInfinity)
+    test(Float.PositiveInfinity, Float.NegativeInfinity)
+    test(Float.NaN, Float.NaN)
   }
 
   @Test def absDouble(): Unit = {
-    assertSameDouble(0.0, Math.abs(0.0))
-    assertSameDouble(0.0, Math.abs(-0.0))
-    assertSameDouble(42.156, Math.abs(42.156))
-    assertSameDouble(42.654, Math.abs(-42.654))
-    assertSameDouble(Double.PositiveInfinity, Math.abs(Double.PositiveInfinity))
-    assertSameDouble(Double.PositiveInfinity, Math.abs(Double.NegativeInfinity))
-    assertSameDouble(Double.NaN, Math.abs(Double.NaN))
+    @noinline def testNoinline(expected: Double, arg: Double): Unit =
+      assertSameDouble(expected, Math.abs(arg))
+
+    @inline def test(expected: Double, arg: Double): Unit = {
+      testNoinline(expected, arg)
+      assertSameDouble(expected, Math.abs(arg))
+    }
+
+    test(0.0, 0.0)
+    test(0.0, -0.0)
+    test(42.156, 42.156)
+    test(42.654, -42.654)
+    test(Double.PositiveInfinity, Double.PositiveInfinity)
+    test(Double.PositiveInfinity, Double.NegativeInfinity)
+    test(Double.NaN, Double.NaN)
   }
 
-  @Test def max(): Unit = {
+  @Test def maxInt(): Unit = {
     assertEquals(0, Math.max(0, 0))
     assertEquals(2, Math.max(0, 2))
     assertEquals(2, Math.max(2, 0))
-    assertEquals(2.0, Math.max(0.0, 2.0), 0.0)
-    assertEquals(2.0, Math.max(2.0, 0.0), 0.0)
-    assertTrue(Math.max(0.0, 0.0).equals(0.0))
-    assertTrue(Math.max(-0.0, 0.0).equals(0.0))
-    assertTrue(Math.max(0.0, -0.0).equals(0.0))
-    assertTrue(Math.max(-0.0, -0.0).equals(-0.0))
-    assertEquals(Double.PositiveInfinity, Math.max(Double.PositiveInfinity, 0.0), 0.0)
-    assertEquals(0.0, Math.max(Double.NegativeInfinity, 0.0), 0.0)
-    assertTrue(Math.max(Double.NaN, 0.0).isNaN)
-    assertTrue(Math.max(0.0, Double.NaN).isNaN)
+  }
+
+  @Test def maxLong(): Unit = {
     assertEquals(Long.MaxValue, Math.max(Long.MaxValue, 0))
     assertEquals(0L, Math.max(Long.MinValue, 0))
   }
 
-  @Test def min(): Unit = {
+  @Test def maxFloat(): Unit = {
+    @noinline def testNoinline(expected: Float, x: Float, y: Float): Unit =
+      assertSameFloat(expected, Math.max(x, y))
+
+    @inline def test(expected: Float, x: Float, y: Float): Unit = {
+      testNoinline(expected, x, y)
+      assertSameFloat(expected, Math.max(x, y))
+    }
+
+    test(2.0f, 0.0f, 2.0f)
+    test(0.0f, -2.5f, 0.0f)
+    test(-0.0f, -2.5f, -0.0f)
+    test(-0.0f, -0.0f, -2.5f)
+
+    test(0.0f, 0.0f, 0.0f)
+    test(0.0f, -0.0f, 0.0f)
+    test(0.0f, 0.0f, -0.0f)
+    test(-0.0f, -0.0f, -0.0f)
+
+    test(Float.PositiveInfinity, Float.PositiveInfinity, 0.0f)
+    test(0.0f, Float.NegativeInfinity, 0.0f)
+
+    test(Float.NaN, Float.NaN, 0.0f)
+    test(Float.NaN, 0.0f, Float.NaN)
+    test(Float.NaN, Float.NaN, Float.PositiveInfinity)
+    test(Float.NaN, Float.NegativeInfinity, Float.NaN)
+    test(Float.NaN, Float.NaN, Float.NaN)
+  }
+
+  @Test def maxDouble(): Unit = {
+    @noinline def testNoinline(expected: Double, x: Double, y: Double): Unit =
+      assertSameDouble(expected, Math.max(x, y))
+
+    @inline def test(expected: Double, x: Double, y: Double): Unit = {
+      testNoinline(expected, x, y)
+      assertSameDouble(expected, Math.max(x, y))
+    }
+
+    test(2.0, 0.0, 2.0)
+    test(0.0, -2.5, 0.0)
+    test(-0.0, -2.5, -0.0)
+    test(-0.0, -0.0, -2.5)
+
+    test(0.0, 0.0, 0.0)
+    test(0.0, -0.0, 0.0)
+    test(0.0, 0.0, -0.0)
+    test(-0.0, -0.0, -0.0)
+
+    test(Double.PositiveInfinity, Double.PositiveInfinity, 0.0)
+    test(0.0, Double.NegativeInfinity, 0.0)
+
+    test(Double.NaN, Double.NaN, 0.0)
+    test(Double.NaN, 0.0, Double.NaN)
+    test(Double.NaN, Double.NaN, Double.PositiveInfinity)
+    test(Double.NaN, Double.NegativeInfinity, Double.NaN)
+    test(Double.NaN, Double.NaN, Double.NaN)
+  }
+
+  @Test def minInt(): Unit = {
     assertEquals(0, Math.min(0, 0))
-    assertEquals(0, Math.min(0, 2))
+    assertEquals(-5, Math.min(0, -5))
     assertEquals(0, Math.min(2, 0))
-    assertEquals(0.0, Math.min(0.0, 2.0), 0.0)
-    assertEquals(0.0, Math.min(2.0, 0.0), 0.0)
-    assertTrue(Math.min(0.0, 0.0).equals(0.0))
-    assertTrue(Math.min(-0.0, 0.0).equals(-0.0))
-    assertTrue(Math.min(0.0, -0.0).equals(-0.0))
-    assertTrue(Math.min(-0.0, -0.0).equals(-0.0))
-    assertEquals(0.0, Math.min(Double.PositiveInfinity, 0.0), 0.0)
-    assertEquals(Double.NegativeInfinity, Math.min(Double.NegativeInfinity, 0.0), 0.0)
-    assertTrue(Math.min(Double.NaN, 0.0).isNaN)
-    assertTrue(Math.min(0.0, Double.NaN).isNaN)
+  }
+
+  @Test def minLong(): Unit = {
     assertEquals(0L, Math.min(Long.MaxValue, 0))
     assertEquals(Long.MinValue, Math.min(Long.MinValue, 0))
   }
 
-  @Test def ceil(): Unit = {
-    assertSameDouble(-0.0, Math.ceil(-0.0))
-    assertSameDouble(0.0, Math.ceil(0.0))
-    assertTrue(Math.ceil(Double.NaN).isNaN)
-    assertSameDouble(Double.PositiveInfinity, Math.ceil(Double.PositiveInfinity))
-    assertSameDouble(Double.NegativeInfinity, Math.ceil(Double.NegativeInfinity))
+  @Test def minFloat(): Unit = {
+    @noinline def testNoinline(expected: Float, x: Float, y: Float): Unit =
+      assertSameFloat(expected, Math.min(x, y))
 
-    assertSameDouble(5.0, Math.ceil(5.0))
-    assertSameDouble(6.0, Math.ceil(5.7))
-    assertSameDouble(-5.0, Math.ceil(-5.7))
-    assertSameDouble(1.0, Math.ceil(0.5))
-    assertSameDouble(-0.0, Math.ceil(-0.5))
+    @inline def test(expected: Float, x: Float, y: Float): Unit = {
+      testNoinline(expected, x, y)
+      assertSameFloat(expected, Math.min(x, y))
+    }
 
-    // Exponent = 51, 2^51 = 2251799813685248
-    assertSameDouble(2251799813685248.0, Math.ceil(JDouble.longBitsToDouble(0x4320000000000000L))) // Exactly 2^51
-    assertSameDouble(2251799813685249.0, Math.ceil(JDouble.longBitsToDouble(0x4320000000000001L))) // 2^51 + 1
-    assertSameDouble(-2251799813685248.0, Math.ceil(JDouble.longBitsToDouble(0xc320000000000000L))) // -2^51
-    assertSameDouble(-2251799813685248.0, Math.ceil(JDouble.longBitsToDouble(0xc320000000000001L))) // -(2^51 + tiny fraction)
+    test(0.0f, 0.0f, 2.0f)
+    test(-0.0f, -0.0f, 2.0f)
+    test(-2.5f, -2.5f, 0.0f)
+    test(-2.5f, 0.0f, -2.5f)
 
-    // Exponent = 52 (all integers are exact beyond this point), 2^52 = 4503599627370496
-    assertSameDouble(4503599627370496.0, Math.ceil(JDouble.longBitsToDouble(0x4330000000000000L))) // Exactly 2^52
-    assertSameDouble(4503599627370497.0, Math.ceil(JDouble.longBitsToDouble(0x4330000000000001L))) // 2^52 + 1
-    assertSameDouble(-4503599627370496.0, Math.ceil(JDouble.longBitsToDouble(0xc330000000000000L))) // -2^52
-    assertSameDouble(-4503599627370497.0, Math.ceil(JDouble.longBitsToDouble(0xc330000000000001L))) // -(2^52 + 1)
+    test(0.0f, 0.0f, 0.0f)
+    test(-0.0f, -0.0f, 0.0f)
+    test(-0.0f, 0.0f, -0.0f)
+    test(-0.0f, -0.0f, -0.0f)
+
+    test(0.0f, Float.PositiveInfinity, 0.0f)
+    test(Float.NegativeInfinity, Float.NegativeInfinity, 0.0f)
+
+    test(Float.NaN, Float.NaN, 0.0f)
+    test(Float.NaN, 0.0f, Float.NaN)
+    test(Float.NaN, Float.NaN, Float.PositiveInfinity)
+    test(Float.NaN, Float.NegativeInfinity, Float.NaN)
+    test(Float.NaN, Float.NaN, Float.NaN)
+  }
+
+  @Test def minDouble(): Unit = {
+    @noinline def testNoinline(expected: Double, x: Double, y: Double): Unit =
+      assertSameDouble(expected, Math.min(x, y))
+
+    @inline def test(expected: Double, x: Double, y: Double): Unit = {
+      testNoinline(expected, x, y)
+      assertSameDouble(expected, Math.min(x, y))
+    }
+
+    test(0.0, 0.0, 2.0)
+    test(-0.0, -0.0, 2.0)
+    test(-2.5, -2.5, 0.0)
+    test(-2.5, 0.0, -2.5)
+
+    test(0.0, 0.0, 0.0)
+    test(-0.0, -0.0, 0.0)
+    test(-0.0, 0.0, -0.0)
+    test(-0.0, -0.0, -0.0)
+
+    test(0.0, Double.PositiveInfinity, 0.0)
+    test(Double.NegativeInfinity, Double.NegativeInfinity, 0.0)
+
+    test(Double.NaN, Double.NaN, 0.0)
+    test(Double.NaN, 0.0, Double.NaN)
+    test(Double.NaN, Double.NaN, Double.PositiveInfinity)
+    test(Double.NaN, Double.NegativeInfinity, Double.NaN)
+    test(Double.NaN, Double.NaN, Double.NaN)
   }
 
   @Test def floor(): Unit = {
-    assertSameDouble(-0.0, Math.floor(-0.0))
-    assertSameDouble(0.0, Math.floor(0.0))
-    assertTrue(Math.floor(Double.NaN).isNaN)
-    assertSameDouble(Double.PositiveInfinity, Math.floor(Double.PositiveInfinity))
-    assertSameDouble(Double.NegativeInfinity, Math.floor(Double.NegativeInfinity))
+    @noinline def fromBits(bits: Long): Double = JDouble.longBitsToDouble(bits)
 
-    assertSameDouble(5.0, Math.floor(5.0))
-    assertSameDouble(5.0, Math.floor(5.7))
-    assertSameDouble(-6.0, Math.floor(-5.7))
-    assertSameDouble(0.0, Math.floor(0.5))
-    assertSameDouble(-1.0, Math.floor(-0.5))
+    @noinline def testNoinline(expected: Double, arg: Double): Unit =
+      assertSameDouble(expected, Math.floor(arg))
+
+    @inline def test(expected: Double, arg: Double): Unit = {
+      testNoinline(expected, arg)
+      assertSameDouble(expected, Math.floor(arg))
+    }
+
+    // Specials
+    test(0.0, 0.0)
+    test(-0.0, -0.0)
+    test(Double.PositiveInfinity, Double.PositiveInfinity)
+    test(Double.NegativeInfinity, Double.NegativeInfinity)
+    test(Double.NaN, Double.NaN)
+
+    // Basic cases
+    test(5.0, 5.0)
+    test(5.0, 5.7)
+    test(-6.0, -5.7)
+    test(0.0, 0.5)
+    test(-1.0, -0.5)
+
+    // Exponent = 19, 2^19 = 524288
+    test(524288.0, fromBits(0x4120000000000000L))
+    test(524288.0, fromBits(0x4120000000000001L))
+    test(-524289.0, fromBits(0xc120000000000001L))
+
+    // Exponent = 20, 2^20 = 1048576
+    test(1048576.0, fromBits(0x4130000000000000L))
+    test(1048576.0, fromBits(0x4130000000000001L))
+    test(-1048577.0, fromBits(0xc130000000000001L))
 
     // Exponent = 51, 2^51 = 2251799813685248
-    assertSameDouble(2251799813685248.0, Math.floor(JDouble.longBitsToDouble(0x4320000000000000L))) // Exactly 2^51
-    assertSameDouble(2251799813685248.0, Math.floor(JDouble.longBitsToDouble(0x4320000000000001L))) // 2^51 + 1
-    assertSameDouble(-2251799813685248.0, Math.floor(JDouble.longBitsToDouble(0xc320000000000000L))) // -2^51
-    assertSameDouble(-2251799813685249.0, Math.floor(JDouble.longBitsToDouble(0xc320000000000001L))) // -(2^51 + tiny fraction)
+    test(2251799813685248.0, fromBits(0x4320000000000000L))
+    test(2251799813685248.0, fromBits(0x4320000000000001L))
+    test(-2251799813685249.0, fromBits(0xc320000000000001L))
 
-    // Exponent = 52 (all integers are exact beyond this point), 2^52 = 4503599627370496
-    assertSameDouble(4503599627370496.0, Math.floor(JDouble.longBitsToDouble(0x4330000000000000L))) // Exactly 2^52
-    assertSameDouble(4503599627370497.0, Math.floor(JDouble.longBitsToDouble(0x4330000000000001L))) // 2^52 + 1
-    assertSameDouble(-4503599627370496.0, Math.floor(JDouble.longBitsToDouble(0xc330000000000000L))) // -2^52
-    assertSameDouble(-4503599627370497.0, Math.floor(JDouble.longBitsToDouble(0xc330000000000001L))) // -(2^52 + 1)
+    // Exponent = 52. All values are exact integers beyond this point.
+    test(4503599627370496.0, fromBits(0x4330000000000000L))
+    test(4503599627370497.0, fromBits(0x4330000000000001L))
+    test(-4503599627370496.0, fromBits(0xc330000000000000L))
+    test(-4503599627370497.0, fromBits(0xc330000000000001L))
   }
 
-  @Test def cbrt(): Unit = {
+  @Test def floorForFloat(): Unit = {
+    // Math.floor(float.toDouble).toFloat is subject to an optimization
+
+    @inline def floatFloor(x: Float): Float = Math.floor(x.toDouble).toFloat
+
+    @noinline def fromBits(bits: Int): Float = JFloat.intBitsToFloat(bits)
+
+    @noinline def testNoinline(expected: Float, arg: Float): Unit =
+      assertSameFloat(expected, floatFloor(arg))
+
+    @inline def test(expected: Float, arg: Float): Unit = {
+      testNoinline(expected, arg)
+      assertSameFloat(expected, floatFloor(arg))
+    }
+
+    // Specials
+    test(0.0f, 0.0f)
+    test(-0.0f, -0.0f)
+    test(Float.PositiveInfinity, Float.PositiveInfinity)
+    test(Float.NegativeInfinity, Float.NegativeInfinity)
+    test(Float.NaN, Float.NaN)
+
+    // Basic cases
+    test(5.0f, 5.0f)
+    test(5.0f, 5.7f)
+    test(-6.0f, -5.7f)
+    test(0.0f, 0.5f)
+    test(-1.0f, -0.5f)
+
+    // Exponent = 15, 2^15 = 32768
+    test(32767.0f, fromBits(0x46ffffff))
+    test(32768.0f, fromBits(0x47000000))
+    test(32768.0f, fromBits(0x47000001))
+    test(-32769.0f, fromBits(0xc7000001))
+
+    // Exponent = 16, 2^16 = 65536
+    test(65535.0f, fromBits(0x477fffff))
+    test(65536.0f, fromBits(0x47800000))
+    test(65536.0f, fromBits(0x47800001))
+    test(-65537.0f, fromBits(0xc7800001))
+
+    // Exponent = 22, 2^22 = 4194304
+    test(4194303.0f, fromBits(0x4a7fffff))
+    test(4194304.0f, fromBits(0x4a800000))
+    test(4194304.0f, fromBits(0x4a800001))
+    test(-4194305.0f, fromBits(0xca800001))
+
+    // Exponent = 23. All values are exact integers beyond this point.
+    test(8388608.0f, fromBits(0x4b000000))
+    test(8388609.0f, fromBits(0x4b000001))
+    test(-8388608.0f, fromBits(0xcb000000))
+    test(-8388609.0f, fromBits(0xcb000001))
+  }
+
+  @Test def ceil(): Unit = {
+    @noinline def fromBits(bits: Long): Double = JDouble.longBitsToDouble(bits)
+
+    @noinline def testNoinline(expected: Double, arg: Double): Unit =
+      assertSameDouble(expected, Math.ceil(arg))
+
+    @inline def test(expected: Double, arg: Double): Unit = {
+      testNoinline(expected, arg)
+      assertSameDouble(expected, Math.ceil(arg))
+    }
+
+    // Specials
+    test(0.0, 0.0)
+    test(-0.0, -0.0)
+    test(Double.PositiveInfinity, Double.PositiveInfinity)
+    test(Double.NegativeInfinity, Double.NegativeInfinity)
+    test(Double.NaN, Double.NaN)
+
+    // Basic cases
+    test(5.0, 5.0)
+    test(6.0, 5.7)
+    test(-5.0, -5.7)
+    test(1.0, 0.5)
+    test(-0.0, -0.5)
+
+    // Exponent = 19, 2^19 = 524288
+    test(524288.0, fromBits(0x4120000000000000L))
+    test(524289.0, fromBits(0x4120000000000001L))
+    test(-524288.0, fromBits(0xc120000000000001L))
+
+    // Exponent = 20, 2^20 = 1048576
+    test(1048576.0, fromBits(0x4130000000000000L))
+    test(1048577.0, fromBits(0x4130000000000001L))
+    test(-1048576.0, fromBits(0xc130000000000001L))
+
+    // Exponent = 51, 2^51 = 2251799813685248
+    test(2251799813685248.0, fromBits(0x4320000000000000L))
+    test(2251799813685249.0, fromBits(0x4320000000000001L))
+    test(-2251799813685248.0, fromBits(0xc320000000000001L))
+
+    // Exponent = 52. All values are exact integers beyond this point.
+    test(4503599627370496.0, fromBits(0x4330000000000000L))
+    test(4503599627370497.0, fromBits(0x4330000000000001L))
+    test(-4503599627370496.0, fromBits(0xc330000000000000L))
+    test(-4503599627370497.0, fromBits(0xc330000000000001L))
+  }
+
+  @Test def ceilForFloat(): Unit = {
+    // Math.ceil(float.toDouble).toFloat is subject to an optimization
+
+    @inline def floatCeil(x: Float): Float = Math.ceil(x.toDouble).toFloat
+
+    @noinline def fromBits(bits: Int): Float = JFloat.intBitsToFloat(bits)
+
+    @noinline def testNoinline(expected: Float, arg: Float): Unit =
+      assertSameFloat(expected, floatCeil(arg))
+
+    @inline def test(expected: Float, arg: Float): Unit = {
+      testNoinline(expected, arg)
+      assertSameFloat(expected, floatCeil(arg))
+    }
+
+    // Specials
+    test(0.0f, 0.0f)
+    test(-0.0f, -0.0f)
+    test(Float.PositiveInfinity, Float.PositiveInfinity)
+    test(Float.NegativeInfinity, Float.NegativeInfinity)
+    test(Float.NaN, Float.NaN)
+
+    // Basic cases
+    test(5.0f, 5.0f)
+    test(6.0f, 5.7f)
+    test(-5.0f, -5.7f)
+    test(1.0f, 0.5f)
+    test(-0.0f, -0.5f)
+
+    // Exponent = 15, 2^15 = 32768
+    test(32768.0f, fromBits(0x46ffffff))
+    test(32768.0f, fromBits(0x47000000))
+    test(32769.0f, fromBits(0x47000001))
+    test(-32768.0f, fromBits(0xc7000001))
+
+    // Exponent = 16, 2^16 = 65536
+    test(65536.0f, fromBits(0x477fffff))
+    test(65536.0f, fromBits(0x47800000))
+    test(65537.0f, fromBits(0x47800001))
+    test(-65536.0f, fromBits(0xc7800001))
+
+    // Exponent = 22, 2^22 = 4194304
+    test(4194304.0f, fromBits(0x4a7fffff))
+    test(4194304.0f, fromBits(0x4a800000))
+    test(4194305.0f, fromBits(0x4a800001))
+    test(-4194304.0f, fromBits(0xca800001))
+
+    // Exponent = 23. All values are exact integers beyond this point.
+    test(8388608.0f, fromBits(0x4b000000))
+    test(8388609.0f, fromBits(0x4b000001))
+    test(-8388608.0f, fromBits(0xcb000000))
+    test(-8388609.0f, fromBits(0xcb000001))
+  }
+
+  @Test def sqrt(): Unit = {
+    @noinline def testNoinline(expected: Double, arg: Double): Unit =
+      assertSameDouble(expected, Math.sqrt(arg))
+
+    @inline def test(expected: Double, arg: Double): Unit = {
+      testNoinline(expected, arg)
+      assertSameDouble(expected, Math.sqrt(arg))
+    }
+
+    // Specials
+    test(0.0, 0.0)
+    test(-0.0, -0.0)
+    test(Double.PositiveInfinity, Double.PositiveInfinity)
+    test(Double.NaN, Double.NegativeInfinity)
+    test(Double.NaN, Double.NaN)
+
+    // Basic cases
+    test(9.56959713346483e153, 9.157718929681829e307)
+    test(8.525008494207994e153, 7.267576982631846e307)
+    test(5.68905116077134e153, 3.2365303109873735e307)
+    test(1.0653008761342563e154, 1.134865956692414e308)
+    test(6.688655530537585e153, 4.4738112806191015e307)
+    test(1.1439113581320376e154, 1.3085331952634828e308)
+    test(4.609661560930272e153, 2.1248979706318112e307)
+    test(5.555519057098493e153, 3.086379199378452e307)
+    test(3.1183312917412086e153, 9.723990045052396e306)
+    test(3.0131347125745516e153, 9.078980796121726e306)
+    test(1.3315558111759214e154, 1.773040878276366e308)
+    test(7.7810712907502e153, 6.054507043173698e307)
+    test(1.1412957080195078e154, 1.3025558931437497e308)
+    test(1.0028524230206328e154, 1.0057129823583541e308)
+    test(4.201815300993636e153, 1.7655251823664245e307)
+
+    // Negatives
+    test(Double.NaN, -Double.MinPositiveValue)
+    test(Double.NaN, Double.MinValue)
+    test(Double.NaN, -5.0)
+  }
+
+  @Test def sqrtForFloat(): Unit = {
+    // Math.sqrt(float.toDouble).toFloat is subject to an optimization
+
+    @inline def floatSqrt(x: Float): Float = Math.sqrt(x.toDouble).toFloat
+
+    @noinline def testNoinline(expected: Float, arg: Float): Unit =
+      assertSameFloat(expected, floatSqrt(arg))
+
+    @inline def test(expected: Float, arg: Float): Unit = {
+      testNoinline(expected, arg)
+      assertSameFloat(expected, floatSqrt(arg))
+    }
+
+    // Specials
+    test(0.0f, 0.0f)
+    test(-0.0f, -0.0f)
+    test(Float.PositiveInfinity, Float.PositiveInfinity)
+    test(Float.NaN, Float.NegativeInfinity)
+    test(Float.NaN, Float.NaN)
+
+    // Basic cases
+    test(1.467785e-6f, 2.1543928e-12f)
+    test(3.718628e-15f, 1.3828194e-29f)
+    test(4.1577532e-13f, 1.7286913e-25f)
+    test(474892.8f, 2.25523171e11f)
+    test(5.1487678e-8f, 2.650981e-15f)
+    test(7.4896282e8f, 5.60945338e17f)
+    test(4.1672856e-11f, 1.736627e-21f)
+    test(1.092528e-4f, 1.1936173e-8f)
+    test(5.1608409e16f, 2.6634277e33f)
+    test(1.97523517e10f, 3.9015542e20f)
+    test(1.21929882e9f, 1.48668953e18f)
+    test(1.221521e-14f, 1.4921137e-28f)
+    test(3.1667793e-10f, 1.0028491e-19f)
+    test(2.3522372f, 5.53302f)
+    test(5.047151f, 25.473732f)
+
+    // Negatives
+    test(Float.NaN, -Float.MinPositiveValue)
+    test(Float.NaN, Float.MinValue)
+    test(Float.NaN, -5.0f)
+  }
+
+  @Test def cbrt(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: Math.cbrt for WasmModule", true)
+  } {
     assertSameDouble(-0.0, Math.cbrt(-0.0))
     assertSameDouble(0.0, Math.cbrt(0.0))
     assertEquals(3.0, Math.cbrt(27.0), 0.0)
@@ -171,7 +529,9 @@ class MathTest {
     assertSameDouble(Double.NegativeInfinity, Math.cbrt(Double.NegativeInfinity))
   }
 
-  @Test def log1p(): Unit = {
+  @Test def log1p(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: Math.log1p for WasmModule", true)
+  } {
     assertTrue(Math.log1p(-2.0).isNaN)
     assertTrue(Math.log1p(Double.NaN).isNaN)
     assertSameDouble(0.0, Math.log1p(0.0))
@@ -182,7 +542,9 @@ class MathTest {
     assertSameDouble(Double.NegativeInfinity, Math.log1p(-1))
   }
 
-  @Test def log10(): Unit = {
+  @Test def log10(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: Math.log10 for WasmModule", true)
+  } {
     assertTrue(Math.log10(-230.0).isNaN)
     assertTrue(Math.log10(Double.NaN).isNaN)
     assertSameDouble(Double.NegativeInfinity, Math.log10(0.0))
@@ -232,33 +594,61 @@ class MathTest {
   }
 
   @Test def copySignForDouble(): Unit = {
-    assertSameDouble(Double.PositiveInfinity, Math.copySign(Double.PositiveInfinity, 1.0))
-    assertSameDouble(Double.NegativeInfinity, Math.copySign(Double.PositiveInfinity, -1.0))
-    assertSameDouble(-5.0, Math.copySign(5.0, -0.0))
-    assertSameDouble(10.5, Math.copySign(-10.5, +0.0))
-    assertSameDouble(65.25, Math.copySign(65.25, 52.0))
-    assertSameDouble(-65.25, Math.copySign(-65.25, -52.0))
-    assertSameDouble(-0.0, Math.copySign(+0.0, -52.0))
-    assertSameDouble(Double.NaN, Math.copySign(Double.NaN, -5.0))
+    @noinline
+    def testNoinline(expected: Double, x: Double, y: Double): Unit =
+      assertSameDouble(expected, Math.copySign(x, y))
+
+    @inline
+    def test(expected: Double, x: Double, y: Double): Unit = {
+      testNoinline(expected, x, y)
+      assertSameDouble(expected, Math.copySign(x, y))
+    }
+
+    test(Double.PositiveInfinity, Double.PositiveInfinity, 1.0)
+    test(Double.NegativeInfinity, Double.PositiveInfinity, -1.0)
+    test(-5.0, 5.0, -0.0)
+    test(10.5, -10.5, +0.0)
+    test(65.25, 65.25, 52.0)
+    test(-65.25, -65.25, -52.0)
+    test(-0.0, +0.0, -52.0)
+    test(Double.NaN, Double.NaN, -5.0)
 
     // NaN as sign argument may be considered positive or negative
     val nanSignResult = Math.copySign(-5.0, Double.NaN)
     assertTrue(nanSignResult == 5.0 || nanSignResult == -5.0)
+
+    @noinline def getNaN(): Double = Double.NaN
+    val nanSignResult2 = Math.copySign(-5.0, getNaN())
+    assertTrue(nanSignResult2 == 5.0 || nanSignResult2 == -5.0)
   }
 
   @Test def copySignForFloat(): Unit = {
-    assertSameFloat(Float.PositiveInfinity, Math.copySign(Float.PositiveInfinity, 1.0f))
-    assertSameFloat(Float.NegativeInfinity, Math.copySign(Float.PositiveInfinity, -1.0f))
-    assertSameFloat(-5.0f, Math.copySign(5.0f, -0.0f))
-    assertSameFloat(10.5f, Math.copySign(-10.5f, +0.0f))
-    assertSameFloat(65.25f, Math.copySign(65.25f, 52.0f))
-    assertSameFloat(-65.25f, Math.copySign(-65.25f, -52.0f))
-    assertSameFloat(-0.0f, Math.copySign(+0.0f, -52.0f))
-    assertSameFloat(Float.NaN, Math.copySign(Float.NaN, -5.0f))
+    @noinline
+    def testNoinline(expected: Float, x: Float, y: Float): Unit =
+      assertSameDouble(expected, Math.copySign(x, y))
+
+    @inline
+    def test(expected: Float, x: Float, y: Float): Unit = {
+      testNoinline(expected, x, y)
+      assertSameDouble(expected, Math.copySign(x, y))
+    }
+
+    test(Float.PositiveInfinity, Float.PositiveInfinity, 1.0f)
+    test(Float.NegativeInfinity, Float.PositiveInfinity, -1.0f)
+    test(-5.0f, 5.0f, -0.0f)
+    test(10.5f, -10.5f, +0.0f)
+    test(65.25f, 65.25f, 52.0f)
+    test(-65.25f, -65.25f, -52.0f)
+    test(-0.0f, +0.0f, -52.0f)
+    test(Float.NaN, Float.NaN, -5.0f)
 
     // NaN as sign argument may be considered positive or negative
     val nanSignResult = Math.copySign(-5.0f, Float.NaN)
     assertTrue(nanSignResult == 5.0f || nanSignResult == -5.0f)
+
+    @noinline def getNaN(): Float = Float.NaN
+    val nanSignResult2 = Math.copySign(-5.0f, getNaN())
+    assertTrue(nanSignResult2 == 5.0f || nanSignResult2 == -5.0f)
   }
 
   @Test def getExponentForFloat(): Unit = {
@@ -514,7 +904,9 @@ class MathTest {
     test(Float.MinPositiveValue, -3.42e-43f)
   }
 
-  @Test def hypot(): Unit = {
+  @Test def hypot(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: Math.hypot for WasmModule", true)
+  } {
     assertEquals(0.0, Math.hypot(0.0, 0.0), 0.01)
     assertEquals(5.0, Math.hypot(3.0, 4.0), 0.01)
     assertTrue(Math.hypot(3.0, Double.NaN).isNaN)
@@ -528,7 +920,9 @@ class MathTest {
     assertSameDouble(0.0, Math.hypot(-0.0, 0.0))
   }
 
-  @Test def expm1(): Unit = {
+  @Test def expm1(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: Math.expm1 for WasmModule", true)
+  } {
     assertTrue(1 / Math.expm1(-0.0) < 0)
     assertTrue(1 / Math.expm1(0.0) > 0)
     assertSameDouble(-0.0, Math.expm1(-0.0))
@@ -542,7 +936,9 @@ class MathTest {
     assertTrue(Math.expm1(Double.NaN).isNaN)
   }
 
-  @Test def sinh(): Unit = {
+  @Test def sinh(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: Math.sinh for WasmModule", true)
+  } {
     assertEquals(Double.NegativeInfinity, Math.sinh(-1234.56), 0.0)
     assertEquals(Double.PositiveInfinity, Math.sinh(1234.56), 0.0)
     assertSameDouble(0.0, Math.sinh(0.0))
@@ -552,7 +948,9 @@ class MathTest {
     assertTrue(Math.sinh(Double.NaN).isNaN)
   }
 
-  @Test def cosh(): Unit = {
+  @Test def cosh(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: Math.cosh for WasmModule", true)
+  } {
     assertEquals(Double.PositiveInfinity, Math.cosh(-1234.56), 0.0)
     assertEquals(Double.PositiveInfinity, Math.cosh(1234.56), 0.0)
     assertEquals(1.0, Math.cosh(-0.0), 0.01)
@@ -562,7 +960,9 @@ class MathTest {
     assertTrue(Math.cosh(Double.NaN).isNaN)
   }
 
-  @Test def tanh(): Unit = {
+  @Test def tanh(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: Math.tanh for WasmModule", true)
+  } {
     assertEquals(-1.0, Math.tanh(-1234.56), 0.01)
     assertEquals(-1.0, Math.tanh(-120.56), 0.01)
     assertEquals(1.0, Math.tanh(1234.56), 0.01)
@@ -573,53 +973,169 @@ class MathTest {
     assertTrue(Math.tanh(Double.NaN).isNaN)
   }
 
+  @Test def IEEEremainder(): Unit = {
+    import Double.{NaN, PositiveInfinity, NegativeInfinity}
+    import Math.{IEEEremainder => rem}
+    import JDouble.{toHexString => hex}
+
+    // Specials
+
+    /* JavaDoc:
+     * > If either argument is NaN, or the first argument is infinite, or the
+     * > second argument is positive zero or negative zero, then the result is NaN.
+     */
+
+    for (x <- List(0.0, -0.0, NaN, PositiveInfinity, NegativeInfinity, 5.0, -5.0)) {
+      assertSameDouble(NaN, rem(NaN, x))
+      assertSameDouble(NaN, rem(x, NaN))
+      assertSameDouble(NaN, rem(PositiveInfinity, x))
+      assertSameDouble(NaN, rem(NegativeInfinity, x))
+      assertSameDouble(NaN, rem(x, +0.0))
+      assertSameDouble(NaN, rem(x, -0.0))
+    }
+
+    /* JavaDoc:
+     * > If the first argument is finite and the second argument is infinite,
+     * > then the result is the same as the first argument.
+     */
+
+    for (x <- List(0.0, -0.0, 5.0, -5.0)) {
+      assertSameDouble(x, rem(x, PositiveInfinity))
+      assertSameDouble(x, rem(x, NegativeInfinity))
+    }
+
+    /* Regular values. Tests ported from Python:
+     * https://github.com/python/cpython/blob/4ef30a5871db2043712945e64f33af81938d68dc/Lib/test/test_math.py#L1779-L1864
+     * Licensed under the Python Software Foundation License Version 2.
+     */
+
+    // triples (x, y, remainder(x, y)) in hexadecimal form.
+    val testCases: List[(String, String, String)] = List(
+      // Remainders modulo 1, showing the ties-to-even behaviour.
+      ("0x4.0p0", "1.0", " 0x0.0p0"),
+      ("0x3.8p0", "1.0", "-0x0.8p0"),
+      ("0x3.0p0", "1.0", " 0x0.0p0"),
+      ("0x2.8p0", "1.0", " 0x0.8p0"),
+      ("0x2.0p0", "1.0", " 0x0.0p0"),
+      ("0x1.8p0", "1.0", "-0x0.8p0"),
+      ("0x1.0p0", "1.0", " 0x0.0p0"),
+      ("0x0.8p0", "1.0", " 0x0.8p0"),
+      ("0x0.0p0", "1.0", " 0x0.0p0"),
+
+      // Other simple cases
+      ("0x1.0p0", "0x0.cp0", " 0x0.4p0"),
+      ("0x1.4p0", "0x0.cp0", "-0x0.4p0"),
+
+      // Reductions modulo 2*pi
+      ("0x0.0p+0", "0x1.921fb54442d18p+2", "0x0.0p+0"),
+      ("0x1.921fb54442d18p+0", "0x1.921fb54442d18p+2", " 0x1.921fb54442d18p+0"),
+      ("0x1.921fb54442d17p+1", "0x1.921fb54442d18p+2", " 0x1.921fb54442d17p+1"),
+      ("0x1.921fb54442d18p+1", "0x1.921fb54442d18p+2", " 0x1.921fb54442d18p+1"),
+      ("0x1.921fb54442d19p+1", "0x1.921fb54442d18p+2", "-0x1.921fb54442d17p+1"),
+      ("0x1.921fb54442d17p+2", "0x1.921fb54442d18p+2", "-0x0.0000000000001p+2"),
+      ("0x1.921fb54442d18p+2", "0x1.921fb54442d18p+2", " 0x0p0"),
+      ("0x1.921fb54442d19p+2", "0x1.921fb54442d18p+2", " 0x0.0000000000001p+2"),
+      ("0x1.2d97c7f3321d1p+3", "0x1.921fb54442d18p+2", " 0x1.921fb54442d14p+1"),
+      ("0x1.2d97c7f3321d2p+3", "0x1.921fb54442d18p+2", "-0x1.921fb54442d18p+1"),
+      ("0x1.2d97c7f3321d3p+3", "0x1.921fb54442d18p+2", "-0x1.921fb54442d14p+1"),
+      ("0x1.921fb54442d17p+3", "0x1.921fb54442d18p+2", "-0x0.0000000000001p+3"),
+      ("0x1.921fb54442d18p+3", "0x1.921fb54442d18p+2", " 0x0p0"),
+      ("0x1.921fb54442d19p+3", "0x1.921fb54442d18p+2", " 0x0.0000000000001p+3"),
+      ("0x1.f6a7a2955385dp+3", "0x1.921fb54442d18p+2", " 0x1.921fb54442d14p+1"),
+      ("0x1.f6a7a2955385ep+3", "0x1.921fb54442d18p+2", " 0x1.921fb54442d18p+1"),
+      ("0x1.f6a7a2955385fp+3", "0x1.921fb54442d18p+2", "-0x1.921fb54442d14p+1"),
+      ("0x1.1475cc9eedf00p+5", "0x1.921fb54442d18p+2", " 0x1.921fb54442d10p+1"),
+      ("0x1.1475cc9eedf01p+5", "0x1.921fb54442d18p+2", "-0x1.921fb54442d10p+1"),
+
+      // Huge modulus, to check that the underlying algorithm doesn't rely on 2.0 * modulus being representable.
+      ("0x1.dp+1023", "0x1.4p+1023", " 0x0.9p+1023"),
+      ("0x1.ep+1023", "0x1.4p+1023", "-0x0.ap+1023"),
+      ("0x1.fp+1023", "0x1.4p+1023", "-0x0.9p+1023")
+    )
+
+    for ((xStr, yStr, expectedStr) <- testCases) {
+      val x = JDouble.parseDouble(xStr)
+      val y = JDouble.parseDouble(yStr)
+      val expected = JDouble.parseDouble(expectedStr)
+      assertSameDouble(s"${hex(x)} rem ${hex(y)}", expected, rem(x, y))
+      assertSameDouble(s"${hex(-x)} rem ${hex(y)}", -expected, rem(-x, y))
+      assertSameDouble(s"${hex(x)} rem ${hex(-y)}", expected, rem(x, -y))
+      assertSameDouble(s"${hex(-x)} rem ${hex(-y)}", -expected, rem(-x, -y))
+    }
+
+    /* Test tiny subnormal modulus: there's potential for
+     * getting the implementation wrong here (for example,
+     * by assuming that modulus/2 is exactly representable).
+     */
+    for (n <- -25 to 25 if n != 0) {
+      val y = n * Double.MinPositiveValue
+      for (m <- 0 until 100) {
+        val x = m * Double.MinPositiveValue
+        val expectedInt = m - n * Math.rint(m.toDouble / n.toDouble).toInt
+        val expected = expectedInt * Double.MinPositiveValue
+        assertSameDouble(s"$m, $n, ${hex(x)} rem ${hex(y)}", expected, rem(x, y))
+        assertSameDouble(s"$m, $n, ${hex(-x)} rem ${hex(y)}", -expected, rem(-x, y))
+        assertSameDouble(s"$m, $n, ${hex(x)} rem ${hex(-y)}", expected, rem(x, -y))
+        assertSameDouble(s"$m, $n, ${hex(-x)} rem ${hex(-y)}", -expected, rem(-x, -y))
+      }
+    }
+  }
+
   @Test def rintForDouble(): Unit = {
-    import Math.rint
+    @noinline
+    def testNoInline(expected: Double, value: Double): Unit =
+      assertSameDouble(expected, Math.rint(value))
+
+    @inline
+    def test(expected: Double, value: Double): Unit = {
+      testNoInline(expected, value)
+      assertSameDouble(expected, Math.rint(value))
+    }
 
     val intLimit = (1L << 52).toDouble
     val halfIntLimit = (1L << 51).toDouble
     val doubleIntLimit = (1L << 53).toDouble
 
     // Specials
-    assertSameDouble(+0.0, rint(+0.0))
-    assertSameDouble(-0.0, rint(-0.0))
-    assertSameDouble(Double.PositiveInfinity, rint(Double.PositiveInfinity))
-    assertSameDouble(Double.NegativeInfinity, rint(Double.NegativeInfinity))
-    assertSameDouble(Double.NaN, rint(Double.NaN))
+    test(+0.0, +0.0)
+    test(-0.0, -0.0)
+    test(Double.PositiveInfinity, Double.PositiveInfinity)
+    test(Double.NegativeInfinity, Double.NegativeInfinity)
+    test(Double.NaN, Double.NaN)
 
     // Positive values
-    assertSameDouble(+0.0, rint(Double.MinPositiveValue))
-    assertSameDouble(+0.0, rint(java.lang.Double.MIN_NORMAL))
-    assertSameDouble(+0.0, rint(0.1))
-    assertSameDouble(+0.0, rint(0.5))
-    assertSameDouble(1.0, rint(0.5000000000000001))
-    assertSameDouble(1.0, rint(0.999))
-    assertSameDouble(1.0, rint(1.4999999999999998))
-    assertSameDouble(2.0, rint(1.5))
-    assertSameDouble(2.0, rint(2.0))
-    assertSameDouble(2.0, rint(2.1))
-    assertSameDouble(2.0, rint(2.5))
-    assertSameDouble(3.0, rint(2.75))
-    assertSameDouble(3.0, rint(3.25))
-    assertSameDouble(4.0, rint(3.5))
-    assertSameDouble(4.0, rint(3.75))
-    assertSameDouble(halfIntLimit - 2.0, rint(halfIntLimit - 1.5))
-    assertSameDouble(halfIntLimit - 1.0, rint(halfIntLimit - 1.25))
-    assertSameDouble(halfIntLimit - 1.0, rint(halfIntLimit - 1.0))
-    assertSameDouble(halfIntLimit - 1.0, rint(halfIntLimit - 0.75))
-    assertSameDouble(halfIntLimit, rint(halfIntLimit - 0.5))
-    assertSameDouble(halfIntLimit, rint(halfIntLimit - 0.25))
-    assertSameDouble(halfIntLimit, rint(halfIntLimit))
-    assertSameDouble(halfIntLimit, rint(halfIntLimit + 0.25))
-    assertSameDouble(halfIntLimit, rint(halfIntLimit + 0.5))
-    assertSameDouble(halfIntLimit + 1.0, rint(halfIntLimit + 0.75))
-    assertSameDouble(halfIntLimit + 1.0, rint(halfIntLimit + 1.0))
-    assertSameDouble(halfIntLimit + 1.0, rint(halfIntLimit + 1.25))
-    assertSameDouble(halfIntLimit + 2.0, rint(halfIntLimit + 1.5))
-    assertSameDouble(intLimit - 2.0, rint(intLimit - 1.5))
-    assertSameDouble(intLimit - 1.0, rint(intLimit - 1.0))
-    assertSameDouble(intLimit, rint(intLimit - 0.5))
-    assertSameDouble(intLimit, rint(intLimit))
+    test(+0.0, Double.MinPositiveValue)
+    test(+0.0, java.lang.Double.MIN_NORMAL)
+    test(+0.0, 0.1)
+    test(+0.0, 0.5)
+    test(1.0, 0.5000000000000001)
+    test(1.0, 0.999)
+    test(1.0, 1.4999999999999998)
+    test(2.0, 1.5)
+    test(2.0, 2.0)
+    test(2.0, 2.1)
+    test(2.0, 2.5)
+    test(3.0, 2.75)
+    test(3.0, 3.25)
+    test(4.0, 3.5)
+    test(4.0, 3.75)
+    test(halfIntLimit - 2.0, halfIntLimit - 1.5)
+    test(halfIntLimit - 1.0, halfIntLimit - 1.25)
+    test(halfIntLimit - 1.0, halfIntLimit - 1.0)
+    test(halfIntLimit - 1.0, halfIntLimit - 0.75)
+    test(halfIntLimit, halfIntLimit - 0.5)
+    test(halfIntLimit, halfIntLimit - 0.25)
+    test(halfIntLimit, halfIntLimit)
+    test(halfIntLimit, halfIntLimit + 0.25)
+    test(halfIntLimit, halfIntLimit + 0.5)
+    test(halfIntLimit + 1.0, halfIntLimit + 0.75)
+    test(halfIntLimit + 1.0, halfIntLimit + 1.0)
+    test(halfIntLimit + 1.0, halfIntLimit + 1.25)
+    test(halfIntLimit + 2.0, halfIntLimit + 1.5)
+    test(intLimit - 2.0, intLimit - 1.5)
+    test(intLimit - 1.0, intLimit - 1.0)
+    test(intLimit, intLimit - 0.5)
+    test(intLimit, intLimit)
 
     val largeIntegers = List(
       // corner cases just above intLimit
@@ -641,44 +1157,418 @@ class MathTest {
       Double.MaxValue
     )
     for (x <- largeIntegers)
-      assertSameDouble(x, rint(x))
+      test(x, x)
 
     // Negative values
-    assertSameDouble(-0.0, rint(-Double.MinPositiveValue))
-    assertSameDouble(-0.0, rint(-java.lang.Double.MIN_NORMAL))
-    assertSameDouble(-0.0, rint(-0.1))
-    assertSameDouble(-0.0, rint(-0.5))
-    assertSameDouble(-1.0, rint(-0.5000000000000001))
-    assertSameDouble(-1.0, rint(-0.999))
-    assertSameDouble(-1.0, rint(-1.4999999999999998))
-    assertSameDouble(-2.0, rint(-1.5))
-    assertSameDouble(-2.0, rint(-2.0))
-    assertSameDouble(-2.0, rint(-2.1))
-    assertSameDouble(-2.0, rint(-2.5))
-    assertSameDouble(-3.0, rint(-2.75))
-    assertSameDouble(-3.0, rint(-3.25))
-    assertSameDouble(-4.0, rint(-3.5))
-    assertSameDouble(-4.0, rint(-3.75))
-    assertSameDouble(-(halfIntLimit - 2.0), rint(-(halfIntLimit - 1.5)))
-    assertSameDouble(-(halfIntLimit - 1.0), rint(-(halfIntLimit - 1.25)))
-    assertSameDouble(-(halfIntLimit - 1.0), rint(-(halfIntLimit - 1.0)))
-    assertSameDouble(-(halfIntLimit - 1.0), rint(-(halfIntLimit - 0.75)))
-    assertSameDouble(-halfIntLimit, rint(-(halfIntLimit - 0.5)))
-    assertSameDouble(-halfIntLimit, rint(-(halfIntLimit - 0.25)))
-    assertSameDouble(-halfIntLimit, rint(-halfIntLimit))
-    assertSameDouble(-halfIntLimit, rint(-(halfIntLimit + 0.25)))
-    assertSameDouble(-halfIntLimit, rint(-(halfIntLimit + 0.5)))
-    assertSameDouble(-(halfIntLimit + 1.0), rint(-(halfIntLimit + 0.75)))
-    assertSameDouble(-(halfIntLimit + 1.0), rint(-(halfIntLimit + 1.0)))
-    assertSameDouble(-(halfIntLimit + 1.0), rint(-(halfIntLimit + 1.25)))
-    assertSameDouble(-(halfIntLimit + 2.0), rint(-(halfIntLimit + 1.5)))
-    assertSameDouble(-(intLimit - 2.0), rint(-(intLimit - 1.5)))
-    assertSameDouble(-(intLimit - 1.0), rint(-(intLimit - 1.0)))
-    assertSameDouble(-intLimit, rint(-(intLimit - 0.5)))
-    assertSameDouble(-intLimit, rint(-intLimit))
+    test(-0.0, -Double.MinPositiveValue)
+    test(-0.0, -java.lang.Double.MIN_NORMAL)
+    test(-0.0, -0.1)
+    test(-0.0, -0.5)
+    test(-1.0, -0.5000000000000001)
+    test(-1.0, -0.999)
+    test(-1.0, -1.4999999999999998)
+    test(-2.0, -1.5)
+    test(-2.0, -2.0)
+    test(-2.0, -2.1)
+    test(-2.0, -2.5)
+    test(-3.0, -2.75)
+    test(-3.0, -3.25)
+    test(-4.0, -3.5)
+    test(-4.0, -3.75)
+    test(-(halfIntLimit - 2.0), -(halfIntLimit - 1.5))
+    test(-(halfIntLimit - 1.0), -(halfIntLimit - 1.25))
+    test(-(halfIntLimit - 1.0), -(halfIntLimit - 1.0))
+    test(-(halfIntLimit - 1.0), -(halfIntLimit - 0.75))
+    test(-halfIntLimit, -(halfIntLimit - 0.5))
+    test(-halfIntLimit, -(halfIntLimit - 0.25))
+    test(-halfIntLimit, -halfIntLimit)
+    test(-halfIntLimit, -(halfIntLimit + 0.25))
+    test(-halfIntLimit, -(halfIntLimit + 0.5))
+    test(-(halfIntLimit + 1.0), -(halfIntLimit + 0.75))
+    test(-(halfIntLimit + 1.0), -(halfIntLimit + 1.0))
+    test(-(halfIntLimit + 1.0), -(halfIntLimit + 1.25))
+    test(-(halfIntLimit + 2.0), -(halfIntLimit + 1.5))
+    test(-(intLimit - 2.0), -(intLimit - 1.5))
+    test(-(intLimit - 1.0), -(intLimit - 1.0))
+    test(-intLimit, -(intLimit - 0.5))
+    test(-intLimit, -intLimit)
 
     for (x <- largeIntegers)
-      assertSameDouble(-x, rint(-x))
+      test(-x, -x)
+  }
+
+  @Test def rintForFloat(): Unit = {
+    // Math.rint(float.toDouble).toFloat is subject to an optimization
+
+    @inline def floatRint(x: Float): Float = Math.rint(x.toDouble).toFloat
+
+    @noinline
+    def testNoInline(expected: Float, value: Float): Unit =
+      assertSameFloat(expected, floatRint(value))
+
+    @inline
+    def test(expected: Float, value: Float): Unit = {
+      testNoInline(expected, value)
+      assertSameFloat(expected, floatRint(value))
+    }
+
+    val intLimit = 1 << 23
+    val halfIntLimit = 1 << 22
+    val doubleIntLimit = 1 << 24
+
+    // Specials
+    test(+0.0f, +0.0f)
+    test(-0.0f, -0.0f)
+    test(Float.PositiveInfinity, Float.PositiveInfinity)
+    test(Float.NegativeInfinity, Float.NegativeInfinity)
+    test(Float.NaN, Float.NaN)
+
+    // Positive values
+    test(+0.0f, Float.MinPositiveValue)
+    test(+0.0f, java.lang.Float.MIN_NORMAL)
+    test(+0.0f, 0.1f)
+    test(+0.0f, 0.5f)
+    test(1.0f, 0.50000006f)
+    test(1.0f, 0.999f)
+    test(1.0f, 1.4999999f)
+    test(2.0f, 1.5f)
+    test(2.0f, 2.0f)
+    test(2.0f, 2.1f)
+    test(2.0f, 2.5f)
+    test(3.0f, 2.75f)
+    test(3.0f, 3.25f)
+    test(4.0f, 3.5f)
+    test(4.0f, 3.75f)
+    test(halfIntLimit - 2.0f, halfIntLimit - 1.5f)
+    test(halfIntLimit - 1.0f, halfIntLimit - 1.25f)
+    test(halfIntLimit - 1.0f, halfIntLimit - 1.0f)
+    test(halfIntLimit - 1.0f, halfIntLimit - 0.75f)
+    test(halfIntLimit, halfIntLimit - 0.5f)
+    test(halfIntLimit, halfIntLimit - 0.25f)
+    test(halfIntLimit, halfIntLimit)
+    test(halfIntLimit, halfIntLimit + 0.25f)
+    test(halfIntLimit, halfIntLimit + 0.5f)
+    test(halfIntLimit + 1.0f, halfIntLimit + 0.75f)
+    test(halfIntLimit + 1.0f, halfIntLimit + 1.0f)
+    test(halfIntLimit + 1.0f, halfIntLimit + 1.25f)
+    test(halfIntLimit + 2.0f, halfIntLimit + 1.5f)
+    test(intLimit - 2.0f, intLimit - 1.5f)
+    test(intLimit - 1.0f, intLimit - 1.0f)
+    test(intLimit, intLimit - 0.5f)
+    test(intLimit, intLimit)
+
+    val largeIntegers = List(
+      // corner cases just above intLimit
+      intLimit + 1.0f,
+      intLimit + 2.0f,
+      intLimit + 3.0f,
+      intLimit + 4.0f,
+      // corner cases around doubleIntLimit
+      doubleIntLimit - 4.0f,
+      doubleIntLimit - 3.0f,
+      doubleIntLimit - 2.0f,
+      doubleIntLimit - 1.0f,
+      doubleIntLimit,
+      doubleIntLimit + 2.0f,
+      doubleIntLimit + 4.0f,
+      doubleIntLimit + 6.0f,
+      doubleIntLimit + 8.0f,
+      doubleIntLimit + 16.0f,
+      Float.MaxValue
+    )
+    for (x <- largeIntegers)
+      test(x, x)
+
+    // Negative values
+    test(-0.0f, -Float.MinPositiveValue)
+    test(-0.0f, -java.lang.Float.MIN_NORMAL)
+    test(-0.0f, -0.1f)
+    test(-0.0f, -0.5f)
+    test(-1.0f, -0.50000006f)
+    test(-1.0f, -0.999f)
+    test(-1.0f, -1.4999999f)
+    test(-2.0f, -1.5f)
+    test(-2.0f, -2.0f)
+    test(-2.0f, -2.1f)
+    test(-2.0f, -2.5f)
+    test(-3.0f, -2.75f)
+    test(-3.0f, -3.25f)
+    test(-4.0f, -3.5f)
+    test(-4.0f, -3.75f)
+    test(-(halfIntLimit - 2.0f), -(halfIntLimit - 1.5f))
+    test(-(halfIntLimit - 1.0f), -(halfIntLimit - 1.25f))
+    test(-(halfIntLimit - 1.0f), -(halfIntLimit - 1.0f))
+    test(-(halfIntLimit - 1.0f), -(halfIntLimit - 0.75f))
+    test(-halfIntLimit, -(halfIntLimit - 0.5f))
+    test(-halfIntLimit, -(halfIntLimit - 0.25f))
+    test(-halfIntLimit, -halfIntLimit)
+    test(-halfIntLimit, -(halfIntLimit + 0.25f))
+    test(-halfIntLimit, -(halfIntLimit + 0.5f))
+    test(-(halfIntLimit + 1.0f), -(halfIntLimit + 0.75f))
+    test(-(halfIntLimit + 1.0f), -(halfIntLimit + 1.0f))
+    test(-(halfIntLimit + 1.0f), -(halfIntLimit + 1.25f))
+    test(-(halfIntLimit + 2.0f), -(halfIntLimit + 1.5f))
+    test(-(intLimit - 2.0f), -(intLimit - 1.5f))
+    test(-(intLimit - 1.0f), -(intLimit - 1.0f))
+    test(-intLimit, -(intLimit - 0.5f))
+    test(-intLimit, -intLimit)
+
+    for (x <- largeIntegers)
+      test(-x, -x)
+  }
+
+  @Test def roundForDouble(): Unit = {
+    import Math.round
+
+    val intLimit = 1L << 52
+    val halfIntLimit = 1L << 51
+    val doubleIntLimit = 1L << 53
+
+    // Specials
+    assertEquals(0L, round(+0.0))
+    assertEquals(0L, round(-0.0))
+    assertEquals(Long.MaxValue, round(Double.PositiveInfinity))
+    assertEquals(Long.MinValue, round(Double.NegativeInfinity))
+    assertEquals(0L, round(Double.NaN))
+
+    // Positive values
+    assertEquals(0L, round(Double.MinPositiveValue))
+    assertEquals(0L, round(java.lang.Double.MIN_NORMAL))
+    assertEquals(0L, round(0.1))
+    assertEquals(1L, round(0.5))
+    assertEquals(1L, round(0.5000000000000001))
+    assertEquals(1L, round(0.999))
+    assertEquals(1L, round(1.4999999999999998))
+    assertEquals(2L, round(1.5))
+    assertEquals(2L, round(2.0))
+    assertEquals(2L, round(2.1))
+    assertEquals(3L, round(2.5))
+    assertEquals(3L, round(2.75))
+    assertEquals(3L, round(3.25))
+    assertEquals(4L, round(3.5))
+    assertEquals(4L, round(3.75))
+    assertEquals(halfIntLimit - 2L, round(halfIntLimit - 1.75))
+    assertEquals(halfIntLimit - 1L, round(halfIntLimit - 1.5))
+    assertEquals(halfIntLimit - 1L, round(halfIntLimit - 1.25))
+    assertEquals(halfIntLimit - 1L, round(halfIntLimit - 1.0))
+    assertEquals(halfIntLimit - 1L, round(halfIntLimit - 0.75))
+    assertEquals(halfIntLimit, round(halfIntLimit - 0.5))
+    assertEquals(halfIntLimit, round(halfIntLimit - 0.25))
+    assertEquals(halfIntLimit, round(halfIntLimit.toDouble))
+    assertEquals(halfIntLimit, round(halfIntLimit + 0.25))
+    assertEquals(halfIntLimit + 1L, round(halfIntLimit + 0.5))
+    assertEquals(halfIntLimit + 1L, round(halfIntLimit + 0.75))
+    assertEquals(halfIntLimit + 1L, round(halfIntLimit + 1.0))
+    assertEquals(halfIntLimit + 1L, round(halfIntLimit + 1.25))
+    assertEquals(halfIntLimit + 2L, round(halfIntLimit + 1.5))
+    assertEquals(intLimit - 2L, round(intLimit - 2.0))
+    assertEquals(intLimit - 1L, round(intLimit - 1.5))
+    assertEquals(intLimit - 1L, round(intLimit - 1.0))
+    assertEquals(intLimit, round(intLimit - 0.5))
+    assertEquals(intLimit, round(intLimit.toDouble))
+
+    val largeIntegers = List(
+      // corner cases just above intLimit
+      intLimit + 1L,
+      intLimit + 2L,
+      intLimit + 3L,
+      intLimit + 4L,
+      // corner cases around doubleIntLimit
+      doubleIntLimit - 4L,
+      doubleIntLimit - 3L,
+      doubleIntLimit - 2L,
+      doubleIntLimit - 1L,
+      doubleIntLimit,
+      doubleIntLimit + 2L,
+      doubleIntLimit + 4L,
+      doubleIntLimit + 6L,
+      doubleIntLimit + 8L,
+      // largest long value that is also a double
+      9223372036854774784L
+    )
+    for (x <- largeIntegers)
+      assertEquals(x, round(x.toDouble))
+
+    val tooLargeIntegers = List(
+      9.223372036854776e18, // 2^63
+      9.223372036854778e18, // next up after 2^63
+      1.8446744073709552e19, // 2^64
+      1.8446744073709556e19, // next up after 2^64
+      3.4028236692093846e38, // 2^128
+      Double.MaxValue
+    )
+    for (x <- tooLargeIntegers)
+      assertEquals(Long.MaxValue, round(x.toDouble))
+
+    // Negative values
+    assertEquals(0L, round(-Double.MinPositiveValue))
+    assertEquals(0L, round(-java.lang.Double.MIN_NORMAL))
+    assertEquals(0L, round(-0.1))
+    assertEquals(0L, round(-0.5))
+    assertEquals(-1L, round(-0.5000000000000001))
+    assertEquals(-1L, round(-0.999))
+    assertEquals(-1L, round(-1.4999999999999998))
+    assertEquals(-1L, round(-1.5))
+    assertEquals(-2L, round(-2.0))
+    assertEquals(-2L, round(-2.1))
+    assertEquals(-2L, round(-2.5))
+    assertEquals(-3L, round(-2.75))
+    assertEquals(-3L, round(-3.25))
+    assertEquals(-3L, round(-3.5))
+    assertEquals(-4L, round(-3.75))
+    assertEquals(-(halfIntLimit - 2L), round(-(halfIntLimit - 1.75)))
+    assertEquals(-(halfIntLimit - 2L), round(-(halfIntLimit - 1.5)))
+    assertEquals(-(halfIntLimit - 1L), round(-(halfIntLimit - 1.25)))
+    assertEquals(-(halfIntLimit - 1L), round(-(halfIntLimit - 1.0)))
+    assertEquals(-(halfIntLimit - 1L), round(-(halfIntLimit - 0.75)))
+    assertEquals(-(halfIntLimit - 1L), round(-(halfIntLimit - 0.5)))
+    assertEquals(-halfIntLimit, round(-(halfIntLimit - 0.25)))
+    assertEquals(-halfIntLimit, round(-halfIntLimit.toDouble))
+    assertEquals(-halfIntLimit, round(-(halfIntLimit + 0.25)))
+    assertEquals(-halfIntLimit, round(-(halfIntLimit + 0.5)))
+    assertEquals(-(halfIntLimit + 1L), round(-(halfIntLimit + 0.75)))
+    assertEquals(-(halfIntLimit + 1L), round(-(halfIntLimit + 1.0)))
+    assertEquals(-(halfIntLimit + 1L), round(-(halfIntLimit + 1.25)))
+    assertEquals(-(halfIntLimit + 1L), round(-(halfIntLimit + 1.5)))
+    assertEquals(-(halfIntLimit + 2L), round(-(halfIntLimit + 1.75)))
+    assertEquals(-(intLimit - 2L), round(-(intLimit - 2.0)))
+    assertEquals(-(intLimit - 2L), round(-(intLimit - 1.5)))
+    assertEquals(-(intLimit - 1L), round(-(intLimit - 1.0)))
+    assertEquals(-(intLimit - 1L), round(-(intLimit - 0.5)))
+    assertEquals(-intLimit, round(-intLimit.toDouble))
+
+    for (x <- largeIntegers)
+      assertEquals(-x, round(-x.toDouble))
+
+    for (x <- tooLargeIntegers) // includes -2^63, which is not actually too large
+      assertEquals(Long.MinValue, round(-x))
+  }
+
+  @Test def roundForFloat(): Unit = {
+    import Math.round
+
+    val intLimit = 1 << 23
+    val halfIntLimit = 1 << 22
+    val doubleIntLimit = 1 << 24
+
+    // Specials
+    assertEquals(0, round(+0.0f))
+    assertEquals(0, round(-0.0f))
+    assertEquals(Int.MaxValue, round(Float.PositiveInfinity))
+    assertEquals(Int.MinValue, round(Float.NegativeInfinity))
+    assertEquals(0, round(Double.NaN))
+
+    // Positive values
+    assertEquals(0, round(Float.MinPositiveValue))
+    assertEquals(0, round(java.lang.Float.MIN_NORMAL))
+    assertEquals(0, round(0.1f))
+    assertEquals(1, round(0.5f))
+    assertEquals(1, round(0.50000006f))
+    assertEquals(1, round(0.999f))
+    assertEquals(1, round(1.4999999f))
+    assertEquals(2, round(1.5f))
+    assertEquals(2, round(2.0f))
+    assertEquals(2, round(2.1f))
+    assertEquals(3, round(2.5f))
+    assertEquals(3, round(2.75f))
+    assertEquals(3, round(3.25f))
+    assertEquals(4, round(3.5f))
+    assertEquals(4, round(3.75f))
+    assertEquals(halfIntLimit - 2, round(halfIntLimit - 1.75f))
+    assertEquals(halfIntLimit - 1, round(halfIntLimit - 1.5f))
+    assertEquals(halfIntLimit - 1, round(halfIntLimit - 1.25f))
+    assertEquals(halfIntLimit - 1, round(halfIntLimit - 1.0f))
+    assertEquals(halfIntLimit - 1, round(halfIntLimit - 0.75f))
+    assertEquals(halfIntLimit, round(halfIntLimit - 0.5f))
+    assertEquals(halfIntLimit, round(halfIntLimit - 0.25f))
+    assertEquals(halfIntLimit, round(halfIntLimit.toFloat))
+    assertEquals(halfIntLimit, round(halfIntLimit + 0.25f))
+    assertEquals(halfIntLimit + 1, round(halfIntLimit + 0.5f))
+    assertEquals(halfIntLimit + 1, round(halfIntLimit + 0.75f))
+    assertEquals(halfIntLimit + 1, round(halfIntLimit + 1.0f))
+    assertEquals(halfIntLimit + 1, round(halfIntLimit + 1.25f))
+    assertEquals(halfIntLimit + 2, round(halfIntLimit + 1.5f))
+    assertEquals(intLimit - 2, round(intLimit - 2.0f))
+    assertEquals(intLimit - 1, round(intLimit - 1.5f))
+    assertEquals(intLimit - 1, round(intLimit - 1.0f))
+    assertEquals(intLimit, round(intLimit - 0.5f))
+    assertEquals(intLimit, round(intLimit.toFloat))
+
+    val largeIntegers = List(
+      // corner cases just above intLimit
+      intLimit + 1,
+      intLimit + 2,
+      intLimit + 3,
+      intLimit + 4,
+      // corner cases around doubleIntLimit
+      doubleIntLimit - 4,
+      doubleIntLimit - 3,
+      doubleIntLimit - 2,
+      doubleIntLimit - 1,
+      doubleIntLimit,
+      doubleIntLimit + 2,
+      doubleIntLimit + 4,
+      doubleIntLimit + 6,
+      doubleIntLimit + 8,
+      // largest int value that is also a float
+      214748352
+    )
+    for (x <- largeIntegers)
+      assertEquals(x, round(x.toFloat))
+
+    val tooLargeIntegers = List(
+      2.14748365e9f, // 2^31
+      2.1474839e9f, // next up after 2^31
+      4.2949673e9f, // 2^32
+      4.2949678e9f, // next up after 2^32
+      1.8446744e19f, // 2^64
+      Float.MaxValue
+    )
+    for (x <- tooLargeIntegers)
+      assertEquals(Int.MaxValue, round(x.toFloat))
+
+    // Negative values
+    assertEquals(0, round(-Float.MinPositiveValue))
+    assertEquals(0, round(-java.lang.Float.MIN_NORMAL))
+    assertEquals(0, round(-0.1f))
+    assertEquals(0, round(-0.5f))
+    assertEquals(-1, round(-0.50000006f))
+    assertEquals(-1, round(-0.999f))
+    assertEquals(-1, round(-1.4999999f))
+    assertEquals(-1, round(-1.5f))
+    assertEquals(-2, round(-2.0f))
+    assertEquals(-2, round(-2.1f))
+    assertEquals(-2, round(-2.5f))
+    assertEquals(-3, round(-2.75f))
+    assertEquals(-3, round(-3.25f))
+    assertEquals(-3, round(-3.5f))
+    assertEquals(-4, round(-3.75f))
+    assertEquals(-(halfIntLimit - 2), round(-(halfIntLimit - 1.75f)))
+    assertEquals(-(halfIntLimit - 2), round(-(halfIntLimit - 1.5f)))
+    assertEquals(-(halfIntLimit - 1), round(-(halfIntLimit - 1.25f)))
+    assertEquals(-(halfIntLimit - 1), round(-(halfIntLimit - 1.0f)))
+    assertEquals(-(halfIntLimit - 1), round(-(halfIntLimit - 0.75f)))
+    assertEquals(-(halfIntLimit - 1), round(-(halfIntLimit - 0.5f)))
+    assertEquals(-halfIntLimit, round(-(halfIntLimit - 0.25f)))
+    assertEquals(-halfIntLimit, round(-halfIntLimit.toFloat))
+    assertEquals(-halfIntLimit, round(-(halfIntLimit + 0.25f)))
+    assertEquals(-halfIntLimit, round(-(halfIntLimit + 0.5f)))
+    assertEquals(-(halfIntLimit + 1), round(-(halfIntLimit + 0.75f)))
+    assertEquals(-(halfIntLimit + 1), round(-(halfIntLimit + 1.0f)))
+    assertEquals(-(halfIntLimit + 1), round(-(halfIntLimit + 1.25f)))
+    assertEquals(-(halfIntLimit + 1), round(-(halfIntLimit + 1.5f)))
+    assertEquals(-(halfIntLimit + 2), round(-(halfIntLimit + 1.75f)))
+    assertEquals(-(intLimit - 2), round(-(intLimit - 2.0f)))
+    assertEquals(-(intLimit - 2), round(-(intLimit - 1.5f)))
+    assertEquals(-(intLimit - 1), round(-(intLimit - 1.0f)))
+    assertEquals(-(intLimit - 1), round(-(intLimit - 0.5f)))
+    assertEquals(-intLimit, round(-intLimit.toFloat))
+
+    for (x <- largeIntegers)
+      assertEquals(-x, round(-x.toFloat))
+
+    for (x <- tooLargeIntegers) // includes -2^31, which is not actually too large
+      assertEquals(Int.MinValue, round(-x))
   }
 
   @Test def roundFloat(): Unit = {
@@ -881,6 +1771,36 @@ class MathTest {
     assertThrows(classOf[ArithmeticException], Math.multiplyExact(-2L, 4611686018427387905L))
   }
 
+  @Test def multiplyExactLongInt(): Unit = {
+    for (n <- Seq(Long.MinValue, -1L, 0L, 1L, Long.MaxValue)) {
+      assertEquals(0L, Math.multiplyExact(n, 0))
+      assertEquals(n, Math.multiplyExact(n, 1))
+    }
+    for (n <- Seq(Int.MinValue, -1, 0, 1, Int.MaxValue)) {
+      assertEquals(0L, Math.multiplyExact(0L, n))
+      assertEquals(n.toLong, Math.multiplyExact(1L, n))
+    }
+    assertEquals(Long.MaxValue, Math.multiplyExact(-9223372036854775807L, -1))
+    assertEquals(2147483648L, Math.multiplyExact(-1L, Int.MinValue))
+    assertEquals(31284307708346368L, Math.multiplyExact(-14567891L, Int.MinValue))
+    assertEquals(9223372036854775806L, Math.multiplyExact(4611686018427387903L, 2))
+    assertEquals(922337202L, Math.multiplyExact(2L, 461168601))
+    assertEquals(Long.MinValue, Math.multiplyExact(4611686018427387904L, -2))
+    assertEquals(-4294967294L, Math.multiplyExact(-2L, Int.MaxValue))
+    assertEquals(-6415938107894138L, Math.multiplyExact(-2987654L, Int.MaxValue))
+
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(Long.MinValue, -1))
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(-12345678910L, Int.MinValue))
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(Long.MinValue, Int.MinValue))
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(Long.MaxValue, Int.MaxValue))
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(Long.MinValue, Int.MaxValue))
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(Long.MaxValue, Int.MinValue))
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(4611686018427387904L, 2))
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(29876541321L, 461168601))
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(4611686018427387905L, -2))
+    assertThrows(classOf[ArithmeticException], Math.multiplyExact(-29876541321L, 461168601))
+  }
+
   @Test def incrementExact(): Unit = {
     assertEquals(Int.MaxValue, Math.incrementExact(Int.MaxValue - 1))
     assertEquals(Long.MaxValue, Math.incrementExact(Long.MaxValue - 1))
@@ -913,6 +1833,222 @@ class MathTest {
 
     assertThrows(classOf[ArithmeticException], Math.toIntExact(-2147483649L))
     assertThrows(classOf[ArithmeticException], Math.toIntExact(2147483648L))
+  }
+
+  @Test def testMultiplyFull(): Unit = {
+    @inline def test(expected: Long, x: Int, y: Int): Unit = {
+      assertEquals(expected, Math.multiplyFull(x, y))
+      assertEquals(expected, Math.multiplyFull(x, hideFromOptimizer(y)))
+      assertEquals(expected, Math.multiplyFull(hideFromOptimizer(x), y))
+      assertEquals(expected, Math.multiplyFull(hideFromOptimizer(x), hideFromOptimizer(y)))
+    }
+
+    test(2641928036408725662L, 1942041231, 1360387202)
+    test(54843908448922272L, 1565939409, 35023008)
+    test(510471553407128558L, 1283300489, 397780222)
+    test(-1211162085735907941L, -1990140693, 608581137)
+    test(-1197265696701533712L, -584098468, 2049766884)
+    test(203152587796496856L, -1809591416, -112264341)
+    test(-1869763755321108598L, 1235591906, -1513253483)
+    test(-737954189546644064L, 675415792, -1092592442)
+    test(-2570904460570261986L, 1639253754, -1568338309)
+    test(1106623967126000400L, 2088029790, 529984760)
+    test(1407516248272451352L, -869881054, -1618055988)
+    test(-2120367337662071940L, -1558894530, 1360173698)
+    test(-1464086284066637244L, -1417313902, 1033000722)
+    test(36729253163312334L, -1673852034, -21942951)
+    test(-3197007331876781046L, 1876799847, -1703435418)
+    test(461794994386945009L, -246001091, -1877207099)
+    test(-1206231192496917804L, 867896526, -1389832954)
+    test(-1739671893103255929L, -1083992841, 1604873969)
+    test(-409626127116780624L, 240101424, -1706054551)
+    test(-3083566560548370936L, -1568530113, 1965895672)
+    test(-1205028798380605000L, -1201743532, 1002733750)
+    test(-1328689065035027168L, 929349664, -1429697687)
+    test(-124212693522020684L, 80893862, -1535502082)
+    test(-82341860111074830L, -243230690, 338534007)
+    test(-846837059701860202L, 1959770926, -432110227)
+    test(335728245390354432L, 506816728, 662425344)
+    test(745294755971022170L, 1521993302, 489683335)
+    test(-2370525755201631608L, 2023520366, -1171485988)
+    test(-1039854583047715776L, 593162592, -1753068378)
+    test(-152985384388127808L, -635946432, 240563319)
+    test(-678107568956539050L, 649113254, -1044667575)
+    test(-3064094283703186444L, -1890896836, 1620444979)
+    test(1240687269228318870L, -1080325230, -1148438669)
+    test(-46551523496333580L, 27167878, -1713476610)
+    test(-2500430606368427103L, 2023288183, -1235825241)
+    test(92963399778762084L, 896198732, 103730787)
+    test(2469065794894324667L, 2105111101, 1172890967)
+    test(172558569988357136L, -142945148, -1207166332)
+    test(335684786634110970L, -1647598405, -203741874)
+    test(2406859843746696240L, 2049365815, 1174441296)
+    test(3100973294006114952L, 1991928152, 1556769651)
+    test(-335912134649077352L, 866240524, -387781598)
+    test(84303320581066207L, 75666091, 1114149277)
+    test(-2623126349572207976L, 1426933667, -1838295928)
+    test(59139945163750590L, 149344270, 395997417)
+    test(-105764175098643999L, 68726447, -1538915217)
+    test(8595303129864000L, 726092025, 11837760)
+    test(-2958527843471399088L, 1536412078, -1925608296)
+    test(1532625839159904477L, 867021537, 1767690621)
+    test(384402376484481316L, 1207235521, 318415396)
+    test(-219376614576542698L, 1816299166, -120782203)
+    test(-672138807810988440L, 531516745, -1264567512)
+    test(-193351903065245331L, 170858169, -1131651499)
+    test(71263251057597648L, 51058196, 1395725988)
+    test(-774312974742971385L, 1958551603, -395349795)
+    test(-1846593638370672048L, 1190143097, -1551572784)
+    test(240083094242536384L, 1404614968, 170924488)
+    test(-130950827889833280L, -115480554, 1133964320)
+    test(128954457719585228L, 735993884, 175211317)
+    test(364779990580792000L, -668489125, -545678272)
+    test(107252402494512045L, 759517757, 141211185)
+    test(3038084150893069044L, -1924640913, -1578519988)
+    test(760804294233336624L, -728394552, -1044494762)
+    test(1171051779605774913L, 848233701, 1380576813)
+    test(-1805862307837393080L, -1385644986, 1303264780)
+    test(172227703288618734L, -104999826, -1640266559)
+    test(150448013961014407L, 163398103, 920745169)
+    test(-671469201380991232L, 650262784, -1032612073)
+    test(-1325861126942924945L, -1773644581, 747534845)
+    test(987406376890116568L, -1626507773, -607071416)
+    test(2918138947401192144L, 1695881208, 1720721318)
+    test(-2590993826910153940L, -1397240042, 1854365570)
+    test(954644624447419276L, -1516139806, -629654746)
+    test(407510452326678620L, -384747652, -1059162935)
+    test(149866317537821404L, 1530355444, 97929091)
+    test(922044716091910632L, 968149268, 952378674)
+    test(-3508732521573808284L, 1825364562, -1922209182)
+    test(1701723136959404304L, 894776752, 1901841027)
+    test(-2435876799625512705L, -1276062909, 1908900245)
+    test(-516933170985379201L, 657063047, -786732983)
+    test(123334479976750576L, 313765817, 393078128)
+    test(-1072624004420456775L, -894199299, 1199535725)
+    test(301682711612188737L, 330918981, 911651277)
+    test(1790992996470651507L, -1115945231, -1604911197)
+    test(-2750453268538140155L, 1878389719, -1464261245)
+    test(758285757353272504L, 1259684942, 601964612)
+    test(-218581674312137400L, -161533394, 1353167100)
+    test(-1824007072461951836L, -1244277844, 1465916219)
+    test(-92753167730460334L, -65368843, 1418920138)
+    test(-2326636630979491248L, 1124395877, -2069232624)
+    test(-7380586257943446L, 29715454, -248375349)
+    test(31319707234597638L, 491995506, 63658523)
+    test(-1196559502630778250L, -1752963990, 682592175)
+    test(166065559841839548L, -911521074, -182185102)
+    test(-1222260378510810100L, 1071539812, -1140657925)
+    test(57800571165871464L, -257569032, -224408077)
+    test(332444627169725608L, 1247224172, 266547614)
+    test(217903869180130650L, 1069161915, 203808110)
+    test(920425054266935850L, -901689546, -1020778225)
+    test(-507632632656614388L, 864632142, -587108214)
+  }
+
+  @Test def testMultiplyHigh(): Unit = {
+    def test(expected: Long, x: Long, y: Long): Unit =
+      assertEquals(expected, Math.multiplyHigh(x, y))
+
+    test(-2514789262281153376L, 8217931296694472096L, -5644933286224084859L)
+    test(-298247406641127011L, -8034902747807161194L, 684724352445702293L)
+    test(242644198957550459L, 717019025263929004L, 6242505821226454837L)
+    test(-1089698470915011537L, -7558081430876177893L, 2659588811568490384L)
+    test(138675986327040026L, 2362930226177876193L, 1082605148727562445L)
+    test(-1260260349245855816L, -3350308785473442797L, 6938972380570262589L)
+    test(-1799534229489533301L, -4097805274432763180L, 8100811327075225922L)
+    test(437623091041087696L, -2968271773754119013L, -2719670493975918294L)
+    test(-107841114219899514L, 2013609532543228156L, -987936043452088475L)
+    test(2757621741022067854L, -7005993850636185311L, -7260803191272031988L)
+    test(-187671345159116030L, 1781219534362173574L, -1943570237881252419L)
+    test(-515018730942796014L, 6085558843030314089L, -1561141543105626636L)
+    test(-119091959391883575L, 7423442237814967910L, -295935339127164155L)
+    test(18351865713513547L, -1886460125362775846L, -179453657960126825L)
+    test(3928100041033091765L, 8449838094261471293L, 8575389888485029447L)
+    test(-7404756889594137L, -89549316594063561L, 1525345591296625693L)
+    test(714591873345926311L, -2929853068304815970L, -4499165349746322236L)
+    test(1305977852854305585L, -5568549492657237090L, -4326268312655360053L)
+    test(-2435010516398991446L, 6443930667478151719L, -6970592660082469124L)
+    test(2031324595328562735L, 5390460907312723801L, 6951413911530987604L)
+    test(34713245667458599L, -535353692461820541L, -1196118319182197181L)
+    test(255381044848343425L, -3176530727082196631L, -1483048388428836603L)
+    test(6566871520624982L, -33326351213089011L, -3634883324950494373L)
+    test(156130078476475485L, 687410849583778615L, 4189767446364284457L)
+    test(1647679448547038188L, 4460502251200507739L, 6814102850116870938L)
+    test(-2241611115434343963L, 5633894511267143863L, -7339581257068946568L)
+    test(-93572860194426351L, -1075368508503119813L, 1605137764964203383L)
+    test(1663347345126188661L, -6330756750592024018L, -4846710115399342760L)
+    test(-1686630202076061136L, 5124142056960069542L, -6071813649745693328L)
+    test(728105493712673843L, -8079843401135830331L, -1662306437683128283L)
+    test(-2030727779883712688L, 4452689522888653156L, -8412963770845872378L)
+    test(734253555387491804L, 5835084770836409518L, 2321232330529258387L)
+    test(2018627311798804222L, -7211950082779933827L, -5163250018863045382L)
+    test(-1244560006523295051L, -7326211205612788508L, 3133690700470219958L)
+    test(-492070935033321215L, 1614944457187625808L, -5620692751550184667L)
+    test(319340972880203566L, 2310036532484690677L, 2550090059672932009L)
+    test(1766280783448332865L, 5949345770128658249L, 5476590340096838859L)
+    test(2757208297958468913L, -5707089944199929572L, -8911987777945981523L)
+    test(408328069441815717L, 1242541635079749093L, 6062028975489127199L)
+    test(-77985829287979398L, -7943526433115400350L, 181101510313367840L)
+    test(-230121117022373017L, -780391911062895469L, 5439555807140802418L)
+    test(2588662639521587653L, 7451684432618227097L, 6408268846625040081L)
+    test(861249002493118404L, 1744344496585548181L, 9107856827493957233L)
+    test(-2703044944335540474L, 8052570526613861366L, -6192106997771248181L)
+    test(-2975059248415970510L, 6503508572335523474L, -8438546047759521035L)
+    test(-370291189062632935L, -8722964233277178137L, 783067156383574516L)
+    test(-90473002639507852L, 852694261922564555L, -1957245873225555126L)
+    test(-218977334338454381L, -1819563432425194345L, 2219993418476586419L)
+    test(-1087231185918604076L, -2941838679159182506L, 6817462690146034563L)
+    test(-1170480051005916145L, -2771463765488827700L, 7790665067735548924L)
+    test(-371145713487913188L, 3224241917397787909L, -2123423169279885562L)
+    test(-502492608136209963L, 1568228348895174267L, -5910716094215359887L)
+    test(1445926343733049503L, -7706328512722939071L, -3461133686196008644L)
+    test(-1374053009197983052L, -8787832166727089323L, 2884306814637966447L)
+    test(-1910150305525172307L, 8663815092401732543L, -4067036686787486282L)
+    test(2074971709256543740L, 8092193156887080609L, 4730049238662438083L)
+    test(953725989108917020L, 8492699833366153401L, 2071560232049848145L)
+    test(334989155711573307L, 1093268576921704206L, 5652279186765632978L)
+    test(129011196343964709L, 1000276763122669782L, 2379178052852915387L)
+    test(239042793587178901L, 3208737625070847213L, 1374235525371105170L)
+    test(127809344420152430L, -7696730067895344868L, -306320508313194466L)
+    test(-2506455997163955037L, -5731747797284935902L, 8066641092198683254L)
+    test(3016086034985660469L, -6992699346126002928L, -7956436339922591224L)
+    test(-1527917483534567268L, -8938885845855254814L, 3153089016969294968L)
+    test(-1268939936756528050L, 5537112727075101653L, -4227439716695399205L)
+    test(-37535014067603004L, -8605247800544091240L, 80462389271855887L)
+    test(-2710920384572235679L, -7926242046619125682L, 6309125338878172023L)
+    test(-3331830886924716794L, 6823617049086893513L, -9007163096323738999L)
+    test(1854911433578401793L, -4644835313936852982L, -7366693150982113934L)
+    test(-3840461794042836575L, 8006480391435326631L, -8848334396141248546L)
+    test(-1212641710132993432L, -7017377545321262459L, 3187699555205380404L)
+    test(946047090630044138L, -5829622550331878687L, -2993588077419595837L)
+    test(3518955178043574292L, -7909090733489625033L, -8207424565425867851L)
+    test(1231895337081111773L, 2841977238766797132L, 7996002817598962425L)
+    test(-1649686524869089287L, -3558405071306300052L, 8551962049372852642L)
+    test(1156466789444347220L, -8077807627762096372L, -2640945152160624636L)
+    test(-284428196958678125L, 7604654143237097972L, -689942508603024688L)
+    test(24530734973246035L, -4976536915346383672L, -90929133590073966L)
+    test(915668791878818L, -4915702564252847L, -3436153355352311231L)
+    test(-59487608720960501L, 2234272329433906652L, -491145452224512365L)
+    test(-935777346233643464L, 2234022931260640741L, -7726888105936443458L)
+    test(-539196324963981948L, 1233384294780865907L, -8064328899098291942L)
+    test(-302740552339519239L, 1652272762436229815L, -3379936785683182277L)
+    test(-1602328337662720444L, -5891195966699023422L, 5017273391344774367L)
+    test(1971437877011804292L, 6123334000940359947L, 5939021122948580484L)
+    test(3518273874050862283L, -7935043146462869940L, -8178997459486413381L)
+    test(989386049294028022L, 3631504400505165814L, 5025727419987895939L)
+    test(1075600553777136761L, 8162668046881939535L, 2430740540606242760L)
+    test(555876997051543592L, -1422006546765159905L, -7211022146415941068L)
+    test(1442987791832810570L, 3172003226122803882L, 8391676993961733131L)
+    test(122174343239443206L, 592078109511582332L, 3806455273225175653L)
+    test(-555975358284841098L, -2610695041141095892L, 3928430928909536969L)
+    test(1217820260754824228L, -2566343358431797989L, -8753629401971345682L)
+    test(-843540703271762806L, 2010390971620435041L, -7740076278033066915L)
+    test(28227414827282063L, 1691814723551530731L, 307778322255183098L)
+    test(-3487482743675782331L, 8885183126228404590L, -7240447464066348779L)
+    test(-641218088086423374L, -5793475349478143447L, 2041673650588512538L)
+    test(491218135799199820L, -3483174304311045377L, -2601470510458659970L)
+    test(-61083956648009538L, -331097881159246733L, 3403223576515274855L)
+    test(-1760654512150512675L, -6642702867806073297L, 4889326503714183951L)
   }
 
   @Test def floorDiv(): Unit = {

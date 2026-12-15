@@ -23,9 +23,11 @@ import org.scalajs.linker._
 import org.scalajs.linker.interface._
 import org.scalajs.linker.interface.unstable._
 import org.scalajs.linker.standard._
+import org.scalajs.linker.standard.ModuleSet.ModuleID
 
 import org.scalajs.linker.backend.javascript.{ByteArrayWriter, SourceMapWriter}
 import org.scalajs.linker.backend.webassembly._
+
 import org.scalajs.linker.backend.webassembly.component.{
   ComponentBinaryWriter,
   ComponentBuilder,
@@ -38,18 +40,22 @@ final class WebAssemblyLinkerBackend(config: LinkerBackendImpl.Config)
     extends LinkerBackendImpl(config) {
 
   require(
-    Set[ModuleKind](ModuleKind.ESModule, ModuleKind.MinimalWasmModule, ModuleKind.WasmComponent)
-      .contains(coreSpec.moduleKind),
+    coreSpec.moduleKind == ModuleKind.ESModule ||
+    coreSpec.moduleKind == ModuleKind.WasmModule ||
+    coreSpec.moduleKind == ModuleKind.WasmComponent,
     s"The WebAssembly backend does not support the module kind ${coreSpec.moduleKind}."
   )
   require(
+    coreSpec.moduleKind != ModuleKind.ESModule ||
     coreSpec.esFeatures.esVersion >= ESVersion.ES2022,
-    s"The WebAssembly backend requires ECMAScript 2022 or later."
+    s"The WebAssembly backend requires ECMAScript 2022 or later for ESModule."
   )
 
   require(coreSpec.targetIsWebAssembly,
       s"A WebAssembly backend cannot be used with CoreSpec targeting JavaScript")
 
+  require(coreSpec.wasmFeatures.exceptionHandling,
+      "The WebAssembly backend requires WebAssembly exception handling.")
   val loaderJSFileName = OutputPatternsImpl.jsFile(config.outputPatterns, "__loader")
 
   private val fragmentIndex = new SourceMapWriter.Index
@@ -59,150 +65,114 @@ final class WebAssemblyLinkerBackend(config: LinkerBackendImpl.Config)
     new Emitter(Emitter.Config(coreSpec, loaderModuleName))
   }
 
-  private val componentModelProcessor: WasmComponentModelProcessor =
-    WasmComponentModelProcessor()
-
   val symbolRequirements: SymbolRequirement = emitter.symbolRequirements
 
   override def injectedIRFiles: Seq[IRFile] = emitter.injectedIRFiles
 
+  private val isWasmComponent = coreSpec.moduleKind == ModuleKind.WasmComponent
+  private val componentModelProcessor = WasmComponentModelProcessor()
+
   def emit(moduleSet: ModuleSet, output: OutputDirectory, logger: Logger)(
       implicit ec: ExecutionContext): Future[Report] = {
-    moduleSet.modules match {
-      case Nil =>
-        val outputImpl = OutputDirectoryImpl.fromOutputDirectory(output)
-        for {
-          currentFilesList <- outputImpl.listFiles()
-          _ <- Future.traverse(currentFilesList) { f =>
-            outputImpl.delete(f)
+    val emitterResult = emitter.emit(moduleSet, logger)
+
+    val writerInputs = {
+      emitterResult.loaderContent.map { content =>
+        OutputWriter.OneFile(loaderJSFileName, true, () => ByteBuffer.wrap(content))
+      }.iterator ++ emitterResult.body.iterator.flatMap {
+        case (moduleID, emitterModule) =>
+          val customSections = if (isWasmComponent) {
+            val module = moduleSet.modules.find(_.id == moduleID).get
+            val world =
+              ComponentWorld.fromModule(module, coreSpec.wasmFeatures.moduleInitializerExport)
+            List("component-type" -> ComponentBinaryWriter.write(ComponentBuilder.fromWorld(world)))
+          } else {
+            Nil
           }
-        } yield new ReportImpl(Nil)
-      case onlyModule :: Nil =>
-        emit(onlyModule, moduleSet.globalInfo, output, logger)
-      case modules =>
-        throw new UnsupportedOperationException(
-            "The WebAssembly backend does not support multiple modules. Found: " +
-            modules.map(_.id.id).mkString(", "))
-    }
-  }
-
-  private def emit(onlyModule: ModuleSet.Module, globalInfo: LinkedGlobalInfo,
-      output: OutputDirectory, logger: Logger)(
-      implicit ec: ExecutionContext): Future[Report] = {
-    val moduleID = onlyModule.id.id
-    val componentTypePayload = {
-      if (coreSpec.moduleKind == ModuleKind.WasmComponent) {
-        val world = ComponentWorld.fromModule(onlyModule,
-            coreSpec.wasmFeatures.moduleInitializerExport)
-        val component = ComponentBuilder.fromWorld(world)
-        Some(ComponentBinaryWriter.write(component))
-      } else {
-        None
+          moduleWriterInput(moduleID, emitterModule, customSections)
       }
     }
 
-    val emitterResult = emitter.emit(onlyModule, globalInfo, logger)
-    val wasmModule = emitterResult.wasmModule
+    OutputWriter.write(writerInputs, output, config.maxConcurrentWrites,
+        skipContentCheck = isWasmComponent).flatMap { _ =>
+      if (isWasmComponent) {
+        val outputImpl = OutputDirectoryImpl.fromOutputDirectory(output)
+        Future.traverse(moduleSet.modules) { module =>
+          componentModelProcessor.processComponentModel(outputImpl, wasmFileName(module.id), logger)
+        }.map(_ => report(moduleSet))
+      } else {
+        Future.successful(report(moduleSet))
+      }
+    }
+  }
 
-    val outputImpl = OutputDirectoryImpl.fromOutputDirectory(output)
+  private def moduleWriterInput(moduleID: ModuleID,
+      emitterModule: Emitter.Result.Module,
+      customSections: List[(String, ByteBuffer)]): Iterator[OutputWriter.Input] = {
 
-    val watFileName = s"$moduleID.wat"
-    val wasmFileName = s"$moduleID.wasm"
+    val wasmModule = emitterModule.wasmModule
+
+    val watFileName = s"${moduleID.id}.wat"
+    val wasmFileName = this.wasmFileName(moduleID)
     val sourceMapFileName = s"$wasmFileName.map"
-    val jsFileName = OutputPatternsImpl.jsFile(config.outputPatterns, moduleID)
+    val jsFileName = OutputPatternsImpl.jsFile(config.outputPatterns, moduleID.id)
 
-    val filesToProduce0 = Set(
-      wasmFileName,
-      loaderJSFileName,
-      jsFileName
-    )
-    val filesToProduce1 =
-      if (config.sourceMap) filesToProduce0 + sourceMapFileName
-      else filesToProduce0
-    val filesToProduce =
-      if (config.prettyPrint) filesToProduce1 + watFileName
-      else filesToProduce1
+    import OutputWriter.{OneFile, TwoFiles}
 
-    def maybeWriteWatFile(): Future[Unit] = {
-      if (config.prettyPrint) {
-        val textOutput = TextWriter.write(wasmModule)
-        val textOutputBytes = textOutput.getBytes(StandardCharsets.UTF_8)
-        outputImpl.writeFull(watFileName, ByteBuffer.wrap(textOutputBytes))
-      } else {
-        Future.unit
-      }
+    val maybeWat = if (config.prettyPrint) {
+      val file = OneFile(watFileName, true,
+          () => {
+            val textOutput = TextWriter.write(wasmModule)
+            val textOutputBytes = textOutput.getBytes(StandardCharsets.UTF_8)
+            ByteBuffer.wrap(textOutputBytes)
+          })
+      Iterator.single(file)
+    } else {
+      Iterator.empty
     }
 
-    def writeWasmFile(): Future[Unit] = {
-      val emitDebugInfo = !config.minify
-      val additionalCustomSections =
-        componentTypePayload.toList.map("component-type" -> _)
+    val emitDebugInfo = !config.minify
 
-      (if (config.sourceMap) {
-         val sourceMapWriter = new ByteArrayWriter
+    val mainInput = if (config.sourceMap) {
+      TwoFiles(wasmFileName, sourceMapFileName, true, () => {
+        val sourceMapWriter = new ByteArrayWriter
 
-         val wasmFileURI = s"./$wasmFileName"
-         val sourceMapURI = s"./$sourceMapFileName"
+        val wasmFileURI = s"./$wasmFileName"
+        val sourceMapURI = s"./$sourceMapFileName"
 
-         val smWriter = new SourceMapWriter(sourceMapWriter, wasmFileURI,
-             config.relativizeSourceMapBase, fragmentIndex)
-         val binaryOutput = BinaryWriter.writeWithSourceMap(
-             wasmModule, emitDebugInfo, smWriter, sourceMapURI,
-             additionalCustomSections)
-         smWriter.complete()
+        val smWriter = new SourceMapWriter(sourceMapWriter, wasmFileURI,
+            config.relativizeSourceMapBase, fragmentIndex)
+        val binaryOutput = BinaryWriter.writeWithSourceMap(
+            wasmModule, emitDebugInfo, smWriter, sourceMapURI, customSections)
+        smWriter.complete()
 
-         outputImpl.writeFull(wasmFileName, binaryOutput).flatMap { _ =>
-           outputImpl.writeFull(sourceMapFileName, sourceMapWriter.toByteBuffer())
-         }
-       } else {
-         val binaryOutput = BinaryWriter.write(wasmModule, emitDebugInfo, additionalCustomSections)
-         outputImpl.writeFull(wasmFileName, binaryOutput)
-       }).flatMap { _ =>
-        if (coreSpec.moduleKind != ModuleKind.WasmComponent) {
-          Future.unit
-        } else {
-          processComponentModel()
-        }
-      }
+        (binaryOutput, sourceMapWriter.toByteBuffer())
+      })
+    } else {
+      OneFile(wasmFileName, true,
+          () => BinaryWriter.write(wasmModule, emitDebugInfo, customSections))
     }
 
-    def processComponentModel()(implicit ec: ExecutionContext): Future[Unit] = {
-      componentModelProcessor.processComponentModel(
-        outputImpl,
-        wasmFileName,
-        logger
-      ).recover {
-        case e: WasmToolsNotFoundException =>
-          throw e
-        case e: WasmToolsExecutionException =>
-          throw new Exception(
-            s"Failed to process component model: ${e.getMessage}",
-            e
-          )
-      }
+    val jsFileInput = emitterModule.jsFileContent.map { content =>
+      OneFile(jsFileName, true, () => ByteBuffer.wrap(content))
     }
 
-    def writeLoaderFile(): Future[Unit] =
-      outputImpl.writeFull(loaderJSFileName, ByteBuffer.wrap(emitterResult.loaderContent))
-
-    def writeJSFile(): Future[Unit] =
-      outputImpl.writeFull(jsFileName, ByteBuffer.wrap(emitterResult.jsFileContent))
-
-    for {
-      existingFiles <- outputImpl.listFiles()
-      _ <- Future.sequence(existingFiles.filterNot(filesToProduce).map(outputImpl.delete(_)))
-      _ <- maybeWriteWatFile()
-      _ <- writeWasmFile()
-      _ <- writeLoaderFile()
-      _ <- writeJSFile()
-    } yield {
-      val reportModule = new ReportImpl.ModuleImpl(
-        moduleID,
-        jsFileName,
-        None,
-        coreSpec.moduleKind
-      )
-      new ReportImpl(List(reportModule))
-    }
+    maybeWat ++ Iterator(mainInput) ++ jsFileInput.iterator
   }
+
+  private def report(moduleSet: ModuleSet): Report = {
+    val publicModules = for {
+      module <- moduleSet.modules if module.public
+    } yield {
+      val moduleFileName =
+        if (coreSpec.moduleKind != ModuleKind.ESModule) wasmFileName(module.id)
+        else OutputPatternsImpl.jsFile(config.outputPatterns, module.id.id)
+
+      new ReportImpl.ModuleImpl(module.id.id, moduleFileName, None, coreSpec.moduleKind)
+    }
+
+    new ReportImpl(publicModules)
+  }
+
+  private def wasmFileName(moduleID: ModuleID) = s"${moduleID.id}.wasm"
 }

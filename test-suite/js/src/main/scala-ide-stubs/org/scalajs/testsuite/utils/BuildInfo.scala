@@ -22,8 +22,8 @@ private[utils] object BuildInfo {
   final val isNoModule = false
   final val isESModule = false
   final val isCommonJSModule = false
-  final val isMinimalWasmModule = false
   final val isWasmComponent = false
+  final val isWasmModule = false
   final val usesClosureCompiler = false
   final val hasMinifiedNames = false
   final val compliantAsInstanceOfs = false
@@ -36,4 +36,6 @@ private[utils] object BuildInfo {
   final val productionMode = false
   final val esVersion = 0
   final val useECMAScript2015Semantics = false
+  final val isWebAssembly = false
+  final val hasWasmCustomDescriptors = false
 }

@@ -602,18 +602,15 @@ private[sbtplugin] object ScalaJSPluginInternal {
 
         val linkerOutputDir =
           linkerOutputDirectory(linkingResult, resolvedScoped.value.scope, scalaJSLinkerResult)
-        val path = (linkerOutputDir / mainModule.jsFileName).toPath
+        val path = (linkerOutputDir / mainModule.moduleFileName).toPath
 
         mainModule.moduleKind match {
           case ModuleKind.NoModule       => Input.Script(path)
           case ModuleKind.ESModule       => Input.ESModule(path)
           case ModuleKind.CommonJSModule => Input.CommonJSModule(path)
-
-          case ModuleKind.MinimalWasmModule =>
-            // Pretend that we are an ES module for now
-            Input.ESModule(path)
-          case ModuleKind.WasmComponent =>
-            WasmtimeInput.WasmComponent((linkerOutputDir / s"${mainModule.moduleID}.wasm").toPath)
+          case ModuleKind.WasmModule     => Input.WasmModule(path)
+          case ModuleKind.WasmComponent  =>
+            WasmtimeInput.WasmComponent(path)
         }
       },
 

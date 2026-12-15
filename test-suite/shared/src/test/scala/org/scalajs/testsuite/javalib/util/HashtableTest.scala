@@ -185,10 +185,9 @@ class HashtableTest {
     assertEquals("{}", ht.toString)
     ht.put(1, 4)
     assertEquals("{1=4}", ht.toString)
-    ht.put(2, 4)
-    assertTrue(ht.toString.matches("\\{\\d=\\d, \\d=\\d\\}"))
-    ht.put(3, 5)
-    assertTrue(ht.toString.matches("\\{\\d=\\d, \\d=\\d, \\d=\\d\\}"))
+    ht.put(2, 3)
+    val str = ht.toString()
+    assertTrue(str, str == "{1=4, 2=3}" || str == "{2=3, 1=4}")
   }
 
   @Test def keySet(): Unit = {

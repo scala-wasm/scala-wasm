@@ -31,7 +31,7 @@ import java.util.ScalaOps._
 import scala.scalajs.js
 import scala.scalajs.LinkingInfo
 import scala.scalajs.LinkingInfo.{ESVersion, moduleKind}
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmModule, WasmComponent}
 
 /** Compiler from Java regular expressions to JavaScript regular expressions.
  *
@@ -1210,7 +1210,7 @@ private final class PatternCompiler(private val pattern: String, private var fla
   private def buildPossessiveQuantifier(compiledGroupCountBeforeThisToken: Int,
       compiledToken: String, baseRepeater: String): String = {
 
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
       /* Our WasmEngine supports possessive quantifiers.
        * We use them so that we don't need renumbering, which we otherwise
        * use a js.RegExp for.
@@ -1911,7 +1911,7 @@ private final class PatternCompiler(private val pattern: String, private var fla
       } else if (c1 == '>') {
         // Atomic group
         pIndex = start + 3
-        LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+        LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
           // Our WasmEngine directly supports atomic groups, so use them.
           s"(?>${compileInsideGroup()})"
         } {

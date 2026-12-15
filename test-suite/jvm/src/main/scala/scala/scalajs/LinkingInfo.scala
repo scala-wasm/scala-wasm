@@ -23,7 +23,7 @@ object LinkingInfo {
     final val NoModule = 1
     final val ESModule = 2
     final val CommonJSModule = 3
-    final val MinimalWasmModule = 4
+    final val WasmModule = 4
     final val WasmComponent = 5
   }
 }

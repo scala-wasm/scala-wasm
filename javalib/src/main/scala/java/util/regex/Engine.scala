@@ -18,7 +18,7 @@ import java.util.function.Supplier
 
 import scala.scalajs.LinkingInfo
 import scala.scalajs.LinkingInfo.moduleKind
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmModule, WasmComponent}
 
 /** Underlying engine used by `Pattern`.
  *
@@ -111,7 +111,7 @@ private[regex] abstract class Engine {
 
 private[regex] object Engine {
   val engine: Engine = {
-    LinkingInfo.linkTimeIf[Engine](moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    LinkingInfo.linkTimeIf[Engine](moduleKind == WasmModule || moduleKind == WasmComponent) {
       WasmEngine
     } {
       JSEngine

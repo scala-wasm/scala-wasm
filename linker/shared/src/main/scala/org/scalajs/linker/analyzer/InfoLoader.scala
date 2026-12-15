@@ -31,10 +31,9 @@ import org.scalajs.linker.CollectionsCompat.MutableMapCompatOps
 import Platform.emptyThreadSafeMap
 
 private[analyzer] final class InfoLoader(irLoader: IRLoader,
-    checkIRFor: Option[CheckingPhase], linkTimeProperties: LinkTimeProperties,
-    registerJSInterop: Boolean) {
+    checkIRFor: Option[CheckingPhase], linkTimeProperties: LinkTimeProperties) {
 
-  private val generator = new Infos.InfoGenerator(linkTimeProperties, registerJSInterop)
+  private val generator = new Infos.InfoGenerator(linkTimeProperties)
   private var logger: Nullable[Logger] = null
   private val cache = emptyThreadSafeMap[ClassName, InfoLoader.ClassInfoCache]
 
@@ -117,7 +116,7 @@ private[analyzer] object InfoLoader {
       prevJSMethodPropDefInfos =
         genJSMethodPropDefInfos(classDef.jsMethodProps, prevJSMethodPropDefInfos, generator)
 
-      val exportedMembers = prevJSCtorInfo.toList ::: prevJSMethodPropDefInfos
+      val jsMethodProps = prevJSCtorInfo.toList ::: prevJSMethodPropDefInfos
 
       /* We do not cache top-level exports, because they're quite rare,
        * and usually quite small when they exist.
@@ -125,8 +124,20 @@ private[analyzer] object InfoLoader {
       val topLevelExports = classDef.topLevelExportDefs
         .map(generator.generateTopLevelExportInfo(classDef.name.name, _))
 
-      val jsNativeMembers = classDef.jsNativeMembers
-        .map(m => m.name.name -> m.jsNativeLoadSpec).toMap
+      val (jsNativeMembers, wasmImportedMembers) = if (classDef.topLevelImportDefs.isEmpty) {
+        // fast path
+        (Map.empty[MethodName, JSNativeLoadSpec], Set.empty[MethodName])
+      } else {
+        val jsMembersB = Map.newBuilder[MethodName, JSNativeLoadSpec]
+        val wasmImportsB = Set.newBuilder[MethodName]
+        classDef.topLevelImportDefs.foreach[Unit] {
+          case JSNativeMemberDef(_, name, loadSpec) =>
+            jsMembersB += name.name -> loadSpec
+          case WasmImportedMethodDef(_, name, _, _, _, _) =>
+            wasmImportsB += name.name
+        }
+        (jsMembersB.result(), wasmImportsB.result())
+      }
 
       val witTypeDef =
         if (classDef.witTypeDef.isEmpty) None
@@ -143,7 +154,8 @@ private[analyzer] object InfoLoader {
           nonExistent = false, classDef.superClass.map(_.name),
           classDef.interfaces.map(_.name), classDef.jsNativeLoadSpec,
           referencedFieldClasses, prevMethodInfos, jsNativeMembers,
-          witTypeDef, witAliases, witNativeMembers, exportedMembers, topLevelExports)
+          wasmImportedMembers, witTypeDef, witAliases, witNativeMembers, jsMethodProps,
+          topLevelExports)
     }
 
     /** Returns true if the cache has been used and should be kept. */

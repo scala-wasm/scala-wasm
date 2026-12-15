@@ -138,10 +138,12 @@ private[ir] object Tags {
   // New in 1.20
   final val TagLinkTimeIf = TagJSAwait + 1
 
-  // New in Component Model
-  final val TagWitFunctionApply = TagLinkTimeIf + 1
+  // New in 1.23
+  final val TagApplyWasmImport = TagLinkTimeIf + 1
 
-  // Tags for member defs
+  final val TagWitFunctionApply = TagApplyWasmImport + 1
+
+  // Tags for member defs and top-level import defs (common tag namespace)
 
   final val TagFieldDef = 1
   final val TagJSFieldDef = TagFieldDef + 1
@@ -157,7 +159,10 @@ private[ir] object Tags {
 
   final val TagJSConstructorDef = TagJSNativeMemberDef + 1
 
-  final val TagWitNativeMemberDef = TagJSConstructorDef + 1
+  // New in 1.23
+
+  final val TagWasmImportedMethodDef = TagJSConstructorDef + 1
+  final val TagWitNativeMemberDef = TagWasmImportedMethodDef + 1
 
   // Tags for top-level export defs
 
@@ -165,7 +170,8 @@ private[ir] object Tags {
   final val TagTopLevelModuleExportDef = TagTopLevelJSClassExportDef + 1
   final val TagTopLevelMethodExportDef = TagTopLevelModuleExportDef + 1
   final val TagTopLevelFieldExportDef = TagTopLevelMethodExportDef + 1
-  final val TagWitExportDef = TagTopLevelFieldExportDef + 1
+  final val TagTopLevelWasmMethodExportDef = TagTopLevelFieldExportDef + 1
+  final val TagWitExportDef = TagTopLevelWasmMethodExportDef + 1
 
   // Tags for Types
 

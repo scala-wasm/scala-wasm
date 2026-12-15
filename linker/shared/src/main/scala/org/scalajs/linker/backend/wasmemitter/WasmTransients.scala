@@ -52,15 +52,18 @@ object WasmTransients {
       case I64Ctz    => wa.I64Ctz
       case I64Popcnt => wa.I64Popcnt
 
-      case F32Abs => wa.F32Abs
+      case F32Ceil    => wa.F32Ceil
+      case F32Floor   => wa.F32Floor
+      case F32Nearest => wa.F32Nearest
+      case F32Sqrt    => wa.F32Sqrt
 
-      case F64Abs     => wa.F64Abs
-      case F64Ceil    => wa.F64Ceil
-      case F64Floor   => wa.F64Floor
       case F64Nearest => wa.F64Nearest
-      case F64Sqrt    => wa.F64Sqrt
 
+      case F32ConvertI32S => wa.F32ConvertI32S
       case F64ConvertI32U => wa.F64ConvertI32U
+
+      case I32TruncSatF32S => wa.I32TruncSatF32S
+      case I64TruncSatF32S => wa.I64TruncSatF32S
     }
 
     def printIR(out: IRTreePrinter): Unit = {
@@ -81,27 +84,30 @@ object WasmTransients {
     final val I64Ctz = 3
     final val I64Popcnt = 4
 
-    final val F32Abs = 5
+    final val F32Ceil = 5
+    final val F32Floor = 6
+    final val F32Nearest = 7
+    final val F32Sqrt = 8
 
-    final val F64Abs = 6
-    final val F64Ceil = 7
-    final val F64Floor = 8
     final val F64Nearest = 9
-    final val F64Sqrt = 10
 
+    final val F32ConvertI32S = 10
     final val F64ConvertI32U = 11
 
+    final val I32TruncSatF32S = 12
+    final val I64TruncSatF32S = 13
+
     def resultTypeOf(op: Code): Type = (op: @switch) match {
-      case I32Ctz | I32Popcnt =>
+      case I32Ctz | I32Popcnt | I32TruncSatF32S =>
         IntType
 
-      case I64Ctz | I64Popcnt =>
+      case I64Ctz | I64Popcnt | I64TruncSatF32S =>
         LongType
 
-      case F32Abs =>
+      case F32Ceil | F32Floor | F32Nearest | F32Sqrt | F32ConvertI32S =>
         FloatType
 
-      case F64Abs | F64Ceil | F64Floor | F64Nearest | F64Sqrt | F64ConvertI32U =>
+      case F64Nearest | F64ConvertI32U =>
         DoubleType
     }
   }
@@ -134,20 +140,14 @@ object WasmTransients {
     }
 
     def wasmInstr: wa.SimpleInstr = (op: @switch) match {
-      case I32GtU => wa.I32GtU
-
       case I32Rotl => wa.I32Rotl
       case I32Rotr => wa.I32Rotr
 
       case I64Rotl => wa.I64Rotl
       case I64Rotr => wa.I64Rotr
 
-      case F32Min      => wa.F32Min
-      case F32Max      => wa.F32Max
       case F32Copysign => wa.F32Copysign
 
-      case F64Min      => wa.F64Min
-      case F64Max      => wa.F64Max
       case F64Copysign => wa.F64Copysign
     }
 
@@ -163,36 +163,27 @@ object WasmTransients {
     /** Codes are raw Ints to be able to write switch matches on them. */
     type Code = Int
 
-    final val I32GtU = 1
+    final val I32Rotl = 1
+    final val I32Rotr = 2
 
-    final val I32Rotl = 4
-    final val I32Rotr = 5
+    final val I64Rotl = 3
+    final val I64Rotr = 4
 
-    final val I64Rotl = 8
-    final val I64Rotr = 9
+    final val F32Copysign = 5
 
-    final val F32Min = 10
-    final val F32Max = 11
-    final val F32Copysign = 12
-
-    final val F64Min = 13
-    final val F64Max = 14
-    final val F64Copysign = 15
+    final val F64Copysign = 6
 
     def resultTypeOf(op: Code): Type = (op: @switch) match {
-      case I32GtU =>
-        BooleanType
-
       case I32Rotl | I32Rotr =>
         IntType
 
       case I64Rotl | I64Rotr =>
         LongType
 
-      case F32Min | F32Max | F32Copysign =>
+      case F32Copysign =>
         FloatType
 
-      case F64Min | F64Max | F64Copysign =>
+      case F64Copysign =>
         DoubleType
     }
   }

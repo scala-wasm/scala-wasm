@@ -21,7 +21,7 @@ import scala.scalajs.js
 import scala.scalajs.js.|
 import scala.scalajs.LinkingInfo
 import scala.scalajs.LinkingInfo.{linkTimeIf, moduleKind}
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmModule, WasmComponent}
 
 object QueueExecutionContext {
   def timeouts(): ExecutionContextExecutor =
@@ -34,7 +34,7 @@ object QueueExecutionContext {
     new SingleThreadedExecutionContext
 
   def apply(): ExecutionContextExecutor = {
-    linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
       single()
     } {
       if (js.typeOf(js.Dynamic.global.Promise) == "undefined") timeouts()

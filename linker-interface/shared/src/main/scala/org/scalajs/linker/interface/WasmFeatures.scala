@@ -30,7 +30,8 @@ final class WasmFeatures private (
     _witDirectory: Option[String],
     _witWorld: Option[String],
     _moduleInitializerExport: Option[WasmComponentModuleInitializerExport],
-    _useJSPI: Boolean
+    _useJSPI: Boolean,
+    _useCustomDescriptors: Boolean
 ) {
   import WasmFeatures._
 
@@ -40,7 +41,8 @@ final class WasmFeatures private (
       _witDirectory = None,
       _witWorld = None,
       _moduleInitializerExport = None,
-      _useJSPI = false
+      _useJSPI = false,
+      _useCustomDescriptors = false
     )
   }
 
@@ -97,13 +99,25 @@ final class WasmFeatures private (
   def withUseJSPI(useJSPI: Boolean): WasmFeatures =
     copy(useJSPI = useJSPI)
 
+  /** EXPERIMENTAL: Emit custom descriptors and JS propotypes for `@JSExport`.
+   *
+   *  Default: `false`
+   *
+   *  @see [[https://github.com/WebAssembly/custom-descriptors/blob/main/proposals/custom-descriptors/Overview.md]]
+   */
+  def experimentalUseCustomDescriptors: Boolean = _useCustomDescriptors // def while experimental
+
+  def withExperimentalUseCustomDescriptors(useCustomDescriptors: Boolean): WasmFeatures =
+    copy(useCustomDescriptors = useCustomDescriptors)
+
   override def equals(that: Any): Boolean = that match {
     case that: WasmFeatures =>
       this.exceptionHandling == that.exceptionHandling &&
       this.witDirectory == that.witDirectory &&
       this.witWorld == that.witWorld &&
       this.moduleInitializerExport == that.moduleInitializerExport &&
-      this.useJSPI == that.useJSPI
+      this.useJSPI == that.useJSPI &&
+      this.experimentalUseCustomDescriptors == that.experimentalUseCustomDescriptors
     case _ =>
       false
   }
@@ -115,7 +129,8 @@ final class WasmFeatures private (
     acc = mix(acc, witDirectory.##)
     acc = mix(acc, witWorld.##)
     acc = mix(acc, moduleInitializerExport.##)
-    acc = mixLast(acc, useJSPI.##)
+    acc = mix(acc, useJSPI.##)
+    acc = mixLast(acc, experimentalUseCustomDescriptors.##)
     finalizeHash(acc, 6)
   }
 
@@ -125,7 +140,8 @@ final class WasmFeatures private (
        |  witDirectory = $witDirectory,
        |  witWorld = $witWorld,
        |  moduleInitializerExport = $moduleInitializerExport,
-       |  useJSPI = $useJSPI
+       |  useJSPI = $useJSPI,
+       |  experimentalUseCustomDescriptors = $experimentalUseCustomDescriptors
        |)""".stripMargin
   }
 
@@ -135,14 +151,16 @@ final class WasmFeatures private (
       witWorld: Option[String] = this.witWorld,
       moduleInitializerExport: Option[WasmComponentModuleInitializerExport] =
         this.moduleInitializerExport,
-      useJSPI: Boolean = this.useJSPI
+      useJSPI: Boolean = this.useJSPI,
+      useCustomDescriptors: Boolean = this.experimentalUseCustomDescriptors
   ): WasmFeatures = {
     new WasmFeatures(
       _exceptionHandling = exceptionHandling,
       _witDirectory = witDirectory,
       _witWorld = witWorld,
       _moduleInitializerExport = moduleInitializerExport,
-      _useJSPI = useJSPI
+      _useJSPI = useJSPI,
+      _useCustomDescriptors = useCustomDescriptors
     )
   }
 }
@@ -158,6 +176,7 @@ object WasmFeatures {
    *  - `witWorld`: `None`
    *  - `moduleInitializerExport`: `None`
    *  - `useJSPI`: false
+   *  - `experimentalUseCustomDescriptors`: false
    */
   val Defaults: WasmFeatures = new WasmFeatures()
 
@@ -170,6 +189,7 @@ object WasmFeatures {
         .addField("witWorld", wasmFeatures.witWorld)
         .addField("moduleInitializerExport", wasmFeatures.moduleInitializerExport)
         .addField("useJSPI", wasmFeatures.useJSPI)
+        .addField("experimentalUseCustomDescriptors", wasmFeatures.experimentalUseCustomDescriptors)
         .build()
     }
   }

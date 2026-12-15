@@ -27,9 +27,6 @@ import org.junit.Assume._
 import org.scalajs.testsuite.utils.Platform
 import org.scalajs.testsuite.utils.AssertThrows.assertThrows
 
-import scala.scalajs.LinkingInfo.{linkTimeIf, moduleKind}
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
-
 class BigIntegerConstructorsTest {
 
   @Test def testConstructorBytesException(): Unit = {
@@ -146,38 +143,26 @@ class BigIntegerConstructorsTest {
   }
 
   @Test def testConstructorPrime(): Unit = {
-    linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
-      val bitLen = 25
-      val rnd = new Random()
-      val aNumber = new BigInteger(bitLen, 80, rnd)
-      assertEquals(bitLen, aNumber.bitLength())
-    } {
-      assumeTrue("new Random() requires Math.random / JS interop", false)
-    }
+    val bitLen = 25
+    val rnd = new Random(8024290930143779115L)
+    val aNumber = new BigInteger(bitLen, 80, rnd)
+    assertEquals(bitLen, aNumber.bitLength())
   }
 
   @Test def testConstructorPrime2(): Unit = {
-    linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
-      val bitLen = 2
-      val rnd = new Random()
-      val aNumber = new BigInteger(bitLen, 80, rnd)
-      assertEquals(bitLen, aNumber.bitLength())
-      val num = aNumber.intValue()
-      assertTrue(num == 2 || num == 3)
-    } {
-      assumeTrue("new Random() requires Math.random / JS interop", false)
-    }
+    val bitLen = 2
+    val rnd = new Random(8024290930143779115L)
+    val aNumber = new BigInteger(bitLen, 80, rnd)
+    assertEquals(bitLen, aNumber.bitLength())
+    val num = aNumber.intValue()
+    assertTrue(num == 2 || num == 3)
   }
 
   @Test def testConstructorRandom(): Unit = {
-    linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
-      val bitLen = 75
-      val rnd: Random = new Random()
-      val aNumber = new BigInteger(bitLen, rnd)
-      assertTrue(aNumber.bitLength() <= bitLen)
-    } {
-      assumeTrue("new Random() requires Math.random / JS interop", false)
-    }
+    val bitLen = 75
+    val rnd: Random = new Random(8024290930143779115L)
+    val aNumber = new BigInteger(bitLen, rnd)
+    assertTrue(aNumber.bitLength() <= bitLen)
   }
 
   @Test def testConstructorSignBytesException1(): Unit = {

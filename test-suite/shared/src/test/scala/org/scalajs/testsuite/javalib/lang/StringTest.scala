@@ -21,6 +21,9 @@ import org.junit.Assume._
 import org.scalajs.testsuite.utils.AssertThrows.{assertThrows, assertThrowsNPEIfCompliant}
 import org.scalajs.testsuite.utils.Platform._
 
+import scala.scalajs.LinkingInfo.{linkTimeIf, moduleKind}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmComponent, WasmModule}
+
 class StringTest {
 
   @Test def lengthTest(): Unit = {
@@ -56,25 +59,23 @@ class StringTest {
     // null is a valid input
     assertFalse("foo".equalsIgnoreCase(null))
 
-    if (!executingInJVMOnLowerThanJDK(17)) {
-      // #5283 Case folding is done by code point
+    // #5283 Case folding is done by code point
 
-      /* Letters from the Warang Citi script.
-       * "𑢹𑣗𑣁𑣜𑣊 𑣏𑣂𑣕𑣂" is the native name for "Warang Citi"
-       */
-      assertTrue(
-          // "𑢹𑣗𑣁𑣜𑣊" == "𑣙𑣗𑣁𑣜𑣊"; folding on the the first code point
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".equalsIgnoreCase(
-              "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca"))
-      assertTrue(
-          // "𑢹𑣗𑣁𑣜𑣊" == "𑢹𑢷𑢡𑢼𑢪"; folding on the second code point and following
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".equalsIgnoreCase(
-              "\ud806\udcb9\ud806\udcb7\ud806\udca1\ud806\udcbc\ud806\udcaa"))
-      assertFalse(
-          // "𑢹𑣗𑣁𑣜𑣊" != "𑣙𑣗𑣁𑣏𑣊"; mimatch on the next-to-last code point
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".equalsIgnoreCase(
-              "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udccf\ud806\udcca"))
-    }
+    /* Letters from the Warang Citi script.
+     * "𑢹𑣗𑣁𑣜𑣊 𑣏𑣂𑣕𑣂" is the native name for "Warang Citi"
+     */
+    assertTrue(
+        // "𑢹𑣗𑣁𑣜𑣊" == "𑣙𑣗𑣁𑣜𑣊"; folding on the the first code point
+        "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".equalsIgnoreCase(
+            "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca"))
+    assertTrue(
+        // "𑢹𑣗𑣁𑣜𑣊" == "𑢹𑢷𑢡𑢼𑢪"; folding on the second code point and following
+        "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".equalsIgnoreCase(
+            "\ud806\udcb9\ud806\udcb7\ud806\udca1\ud806\udcbc\ud806\udcaa"))
+    assertFalse(
+        // "𑢹𑣗𑣁𑣜𑣊" != "𑣙𑣗𑣁𑣏𑣊"; mimatch on the next-to-last code point
+        "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".equalsIgnoreCase(
+            "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udccf\ud806\udcca"))
   }
 
   @Test def compareTo(): Unit = {
@@ -98,33 +99,31 @@ class StringTest {
     // "ı" and 'i' are considered equal, as well as their uppercase variants
     assertEquals(0, "ıiIİ ıiIİ ıiIİ ıiIİ".compareToIgnoreCase("ıııı iiii IIII İİİİ"))
 
-    if (!executingInJVMOnLowerThanJDK(17)) {
-      // #5283 Case folding is done by code point
+    // #5283 Case folding is done by code point
 
-      /* Letters from the Warang Citi script.
-       * "𑢹𑣗𑣁𑣜𑣊 𑣏𑣂𑣕𑣂" is the native name for "Warang Citi"
-       */
-      assertEquals(
-          // "𑢹𑣗𑣁𑣜𑣊" == "𑣙𑣗𑣁𑣜𑣊"; folding on the the first code point
-          0,
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".compareToIgnoreCase(
-              "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca"))
-      assertEquals(
-          // "𑢹𑣗𑣁𑣜𑣊" == "𑢹𑢷𑢡𑢼𑢪"; folding on the second code point and following
-          0,
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".compareToIgnoreCase(
-              "\ud806\udcb9\ud806\udcb7\ud806\udca1\ud806\udcbc\ud806\udcaa"))
-      assertEquals(
-          // "𑢹𑣗𑣁𑣜𑣊" > "𑣙𑣗𑣁𑣏𑣊"; mismatch on the next-to-last code point
-          13,
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".compareToIgnoreCase(
-              "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udccf\ud806\udcca"))
-      assertEquals(
-          // "𑣙𑣗𑣁𑢯𑣊" < "𑢹𑣗𑣁𑣜𑣊"; mismatch on the next-to-last code point; diff on the folded CPs
-          -13,
-          "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcaf\ud806\udcca".compareToIgnoreCase(
-              "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca"))
-    }
+    /* Letters from the Warang Citi script.
+     * "𑢹𑣗𑣁𑣜𑣊 𑣏𑣂𑣕𑣂" is the native name for "Warang Citi"
+     */
+    assertEquals(
+        // "𑢹𑣗𑣁𑣜𑣊" == "𑣙𑣗𑣁𑣜𑣊"; folding on the the first code point
+        0,
+        "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".compareToIgnoreCase(
+            "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca"))
+    assertEquals(
+        // "𑢹𑣗𑣁𑣜𑣊" == "𑢹𑢷𑢡𑢼𑢪"; folding on the second code point and following
+        0,
+        "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".compareToIgnoreCase(
+            "\ud806\udcb9\ud806\udcb7\ud806\udca1\ud806\udcbc\ud806\udcaa"))
+    assertEquals(
+        // "𑢹𑣗𑣁𑣜𑣊" > "𑣙𑣗𑣁𑣏𑣊"; mismatch on the next-to-last code point
+        13,
+        "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".compareToIgnoreCase(
+            "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udccf\ud806\udcca"))
+    assertEquals(
+        // "𑣙𑣗𑣁𑢯𑣊" < "𑢹𑣗𑣁𑣜𑣊"; mismatch on the next-to-last code point; diff on the folded CPs
+        -13,
+        "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcaf\ud806\udcca".compareToIgnoreCase(
+            "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca"))
   }
 
   @Test def isEmpty(): Unit = {
@@ -153,6 +152,8 @@ class StringTest {
     assertTrue("Scala.js".endsWith("Scala.js"))
     assertFalse("Scala.js".endsWith("JS"))
     assertTrue("banana".endsWith("na"))
+    assertFalse("Scala.js".endsWith("Scala.js!"))
+    assertFalse("".endsWith("a"))
 
     assertThrowsNPEIfCompliant("banana".endsWith(null))
   }
@@ -162,6 +163,17 @@ class StringTest {
     assertEquals(0, "Scala.js".indexOf("Scala.js"))
     assertEquals(1, "ananas".indexOf("na"))
     assertEquals(-1, "Scala.js".indexOf("Java"))
+
+    assertEquals(0, "babar".indexOf("ba", 0))
+    assertEquals(2, "babar".indexOf("ba", 1))
+    assertEquals(2, "babar".indexOf("ba", 2))
+    assertEquals(-1, "babar".indexOf("ba", 3))
+
+    assertEquals(0, "Scala.js".indexOf("Scala", -5))
+    assertEquals(0, "Scala.js".indexOf("", -5))
+    assertEquals(8, "Scala.js".indexOf("", 8))
+    assertEquals(8, "Scala.js".indexOf("", 9))
+    assertEquals(-1, "Scala.js".indexOf("Scala", 9))
   }
 
   @Test def indexOfInt(): Unit = {
@@ -176,7 +188,16 @@ class StringTest {
     assertEquals(0, "Scala.js".lastIndexOf("Scala.js"))
     assertEquals(3, "ananas".lastIndexOf("na"))
     assertEquals(-1, "Scala.js".lastIndexOf("Java"))
+
+    assertEquals(0, "babar".lastIndexOf("ba", 0))
+    assertEquals(0, "babar".lastIndexOf("ba", 1))
+    assertEquals(2, "babar".lastIndexOf("ba", 2))
+    assertEquals(2, "babar".lastIndexOf("ba", 3))
+
     assertEquals(-1, "Negative index".lastIndexOf("N", -5))
+    assertEquals(-1, "ananas".lastIndexOf("", -1))
+    assertEquals(3, "ananas".lastIndexOf("na", 100))
+    assertEquals(6, "ananas".lastIndexOf("", 100))
   }
 
   @Test def lastIndexOfInt(): Unit = {
@@ -193,6 +214,111 @@ class StringTest {
 
   @Test def toLowerCase(): Unit =
     assertEquals("scala.js", "Scala.js".toLowerCase())
+
+  @Test def toLowerCaseSpecialCasingFromScalaNative(): Unit = {
+    assertEquals("\u0069\u0307", "\u0130".toLowerCase()) // İ to i̇
+    assertEquals("iíìĩi\u0307", "IÍÌĨİ".toLowerCase())
+
+    /* Greek lower letter sigma exists in two forms:
+     * \u03c3 'σ' - is standard lower case variant
+     * \u03c2 'ς' - is used when it's final cased character in given word
+     */
+    assertEquals("σ", "Σ".toLowerCase())
+    assertEquals("σς", "ΣΣ".toLowerCase())
+    assertEquals("dς", "DΣ".toLowerCase())
+    assertEquals("dσς aσς bσc", "DΣΣ AΣΣ BΣC".toLowerCase())
+    assertEquals(
+      "dσς a\ud804\udc00σ\ud804\udc00σ\ud804\udc00 bσc",
+      "DΣΣ A\ud804\udc00Σ\ud804\udc00Σ\ud804\udc00 BΣC".toLowerCase()
+    )
+    assertEquals("dσσa", "DΣΣA".toLowerCase())
+    assertEquals("dσς", "DΣΣ".toLowerCase())
+
+    // \u02b9 is not cased character, but it is case-ignorable
+    assertEquals("dσ\u02b9\u02b9ς\u02b9\u02b9", "DΣ\u02b9\u02b9Σ\u02b9\u02b9".toLowerCase())
+    assertEquals("dσ\u02b9\u02b9σ\u02b9\u02b9z", "DΣ\u02b9\u02b9Σ\u02b9\u02b9Z".toLowerCase())
+
+    /* From https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-3/#G34000
+     * in of the paragraphs under Table 3-17:
+     *
+     * > The regular-expression operator * in Table 3-17 is “possessive,”
+     * > consuming as many characters as possible, with no backup.
+     * > This is significant in the case of Final_Sigma, because the sets of
+     * > case-ignorable and cased characters are not disjoint:
+     * > for example, they both contain U+0345 COMBINING GREEK YPOGEGRAMMENI.
+     * > Thus, the Before condition is not satisfied if C is preceded by only
+     * > U+0345, but would be satisfied by the sequence
+     * > <capital-alpha, ypogegrammeni>. Similarly, the After condition is
+     * > satisfied if C is only followed by ypogegrammeni, but would not
+     * > satisfied by the sequence <ypogegrammeni, capital-alpha>.
+     *
+     * Because of https://bugs.openjdk.org/browse/JDK-8133167, the JDK does
+     * not always do the right thing here. And because GCC runs on the JDK and
+     * constant-folds calls to `toLowerCase()`, it also breaks the same cases.
+     */
+    assertEquals("\u0345σ", "\u0345Σ".toLowerCase())
+    assertEquals("\u03b1\u0345ς", "\u0391\u0345Σ".toLowerCase())
+    assertEquals("xσ\u0345\u03b1", "xΣ\u0345\u0391".toLowerCase())
+    if (!executingInJVM && !usesClosureCompiler) {
+      assertEquals("xς\u0345", "xΣ\u0345".toLowerCase())
+      assertEquals("\u03B1\u0345ς\u0345", "\u0391\u0345Σ\u0345".toLowerCase())
+    }
+
+    assertEquals("\u03b1\u0345σ\u0345\u03b1", "\u0391\u0345Σ\u0345\u0391".toLowerCase())
+  }
+
+  @Test def toCaseGreekText(): Unit = {
+    // The expected results were computed on Node.js v26
+
+    val text = {
+      "ΚΑΤΑ ΚΤΗΣΙΦΩΝΤΟΣ Τὴν μὲν παρασκευὴν ὁρᾶτε, ὦ ἄνδρες Ἀθηναῖοι, καὶ τὴν " +
+      "παράταξιν ὅση γεγένηται, καὶ τὰς κατὰ τὴν ἀγορὰν δεήσεις, αἷς κέχρηνταί " +
+      "τινες ὑπὲρ τοῦ τὰ μέτρια καὶ τὰ συνήθη μὴ γίγνεσθαι ἐν τῇ πόλει· ἐγὼ δὲ " +
+      "πεπιστευκὼς ἥκω πρῶτον μὲν τοῖς θεοῖς, δεύτερον δὲ τοῖς νόμοις καὶ ὑμῖν, " +
+      "ἡγούμενος οὐδεμίαν παρασκευὴν μεῖζον ἰσχύειν παρ’ ὑμῖν τῶν νόμων καὶ τῶν " +
+      "δικαίων."
+    }
+
+    assertEquals(
+      "ΚΑΤΑ ΚΤΗΣΙΦΩΝΤΟΣ ΤῊΝ ΜῈΝ ΠΑΡΑΣΚΕΥῊΝ ὉΡΑ͂ΤΕ, Ὦ ἌΝΔΡΕΣ ἈΘΗΝΑΙ͂ΟΙ, ΚΑῚ ΤῊΝ " +
+      "ΠΑΡΆΤΑΞΙΝ ὍΣΗ ΓΕΓΈΝΗΤΑΙ, ΚΑῚ ΤᾺΣ ΚΑΤᾺ ΤῊΝ ἈΓΟΡᾺΝ ΔΕΉΣΕΙΣ, ΑἿΣ ΚΈΧΡΗΝΤΑΊ " +
+      "ΤΙΝΕΣ ὙΠῈΡ ΤΟΥ͂ ΤᾺ ΜΈΤΡΙΑ ΚΑῚ ΤᾺ ΣΥΝΉΘΗ ΜῊ ΓΊΓΝΕΣΘΑΙ ἘΝ ΤΗ͂Ι ΠΌΛΕΙ· ἘΓῺ ΔῈ " +
+      "ΠΕΠΙΣΤΕΥΚῺΣ ἭΚΩ ΠΡΩ͂ΤΟΝ ΜῈΝ ΤΟΙ͂Σ ΘΕΟΙ͂Σ, ΔΕΎΤΕΡΟΝ ΔῈ ΤΟΙ͂Σ ΝΌΜΟΙΣ ΚΑῚ ὙΜΙ͂Ν, " +
+      "ἩΓΟΎΜΕΝΟΣ ΟΥ̓ΔΕΜΊΑΝ ΠΑΡΑΣΚΕΥῊΝ ΜΕΙ͂ΖΟΝ ἸΣΧΎΕΙΝ ΠΑΡ’ ὙΜΙ͂Ν ΤΩ͂Ν ΝΌΜΩΝ ΚΑῚ ΤΩ͂Ν " +
+      "ΔΙΚΑΊΩΝ.",
+      text.toUpperCase()
+    )
+
+    assertEquals(
+      "κατα κτησιφωντος τὴν μὲν παρασκευὴν ὁρᾶτε, ὦ ἄνδρες ἀθηναῖοι, καὶ τὴν " +
+      "παράταξιν ὅση γεγένηται, καὶ τὰς κατὰ τὴν ἀγορὰν δεήσεις, αἷς κέχρηνταί " +
+      "τινες ὑπὲρ τοῦ τὰ μέτρια καὶ τὰ συνήθη μὴ γίγνεσθαι ἐν τῇ πόλει· ἐγὼ δὲ " +
+      "πεπιστευκὼς ἥκω πρῶτον μὲν τοῖς θεοῖς, δεύτερον δὲ τοῖς νόμοις καὶ ὑμῖν, " +
+      "ἡγούμενος οὐδεμίαν παρασκευὴν μεῖζον ἰσχύειν παρ’ ὑμῖν τῶν νόμων καὶ τῶν " +
+      "δικαίων.",
+      text.toLowerCase()
+    )
+
+    assertEquals(
+      "κατα κτησιφωντος τὴν μὲν παρασκευὴν ὁρᾶτε, ὦ ἄνδρες ἀθηναῖοι, καὶ τὴν " +
+      "παράταξιν ὅση γεγένηται, καὶ τὰς κατὰ τὴν ἀγορὰν δεήσεις, αἷς κέχρηνταί " +
+      "τινες ὑπὲρ τοῦ τὰ μέτρια καὶ τὰ συνήθη μὴ γίγνεσθαι ἐν τῆι πόλει· ἐγὼ δὲ " +
+      "πεπιστευκὼς ἥκω πρῶτον μὲν τοῖς θεοῖς, δεύτερον δὲ τοῖς νόμοις καὶ ὑμῖν, " +
+      "ἡγούμενος οὐδεμίαν παρασκευὴν μεῖζον ἰσχύειν παρ’ ὑμῖν τῶν νόμων καὶ τῶν " +
+      "δικαίων.",
+      text.toUpperCase().toLowerCase()
+    )
+
+    assertEquals(
+      "ΚΑΤΑ ΚΤΗΣΙΦΩΝΤΟΣ ΤῊΝ ΜῈΝ ΠΑΡΑΣΚΕΥῊΝ ὉΡΑ͂ΤΕ, Ὦ ἌΝΔΡΕΣ ἈΘΗΝΑΙ͂ΟΙ, ΚΑῚ ΤῊΝ " +
+      "ΠΑΡΆΤΑΞΙΝ ὍΣΗ ΓΕΓΈΝΗΤΑΙ, ΚΑῚ ΤᾺΣ ΚΑΤᾺ ΤῊΝ ἈΓΟΡᾺΝ ΔΕΉΣΕΙΣ, ΑἿΣ ΚΈΧΡΗΝΤΑΊ " +
+      "ΤΙΝΕΣ ὙΠῈΡ ΤΟΥ͂ ΤᾺ ΜΈΤΡΙΑ ΚΑῚ ΤᾺ ΣΥΝΉΘΗ ΜῊ ΓΊΓΝΕΣΘΑΙ ἘΝ ΤΗ͂Ι ΠΌΛΕΙ· ἘΓῺ ΔῈ " +
+      "ΠΕΠΙΣΤΕΥΚῺΣ ἭΚΩ ΠΡΩ͂ΤΟΝ ΜῈΝ ΤΟΙ͂Σ ΘΕΟΙ͂Σ, ΔΕΎΤΕΡΟΝ ΔῈ ΤΟΙ͂Σ ΝΌΜΟΙΣ ΚΑῚ ὙΜΙ͂Ν, " +
+      "ἩΓΟΎΜΕΝΟΣ ΟΥ̓ΔΕΜΊΑΝ ΠΑΡΑΣΚΕΥῊΝ ΜΕΙ͂ΖΟΝ ἸΣΧΎΕΙΝ ΠΑΡ’ ὙΜΙ͂Ν ΤΩ͂Ν ΝΌΜΩΝ ΚΑῚ ΤΩ͂Ν " +
+      "ΔΙΚΑΊΩΝ.",
+      text.toLowerCase().toUpperCase()
+    )
+  }
 
   @Test def charAt(): Unit = {
     @noinline def testNoInline(expected: Char, s: String, i: Int): Unit =
@@ -442,29 +568,56 @@ class StringTest {
         "".subSequence(1, 1))
   }
 
-  @Test def replace(): Unit = {
-    assertEquals("Scala", "Scala.js".replace(".js", ""))
-    assertEquals("Scala.js", "Scala.js".replace("JS", ""))
+  @Test def replaceChar(): Unit = {
+    assertEquals("Scblb.js", "Scala.js".replace('a', 'b'))
     assertEquals("bb", "aa".replace('a', 'b')) // #25
+    assertEquals("foo", "foo".replace('o', 'o'))
+    assertEquals("foo", "foo".replace('p', 'r'))
+
+    // can tear surrogate pairs
+    assertEquals("f\udd1e", "\ud834\udd1e".replace('\ud834', 'f'))
   }
 
-  @Test def matches(): Unit = {
+  @Test def replaceString(): Unit = {
+    assertEquals("Scala", "Scala.js".replace(".js", ""))
+    assertEquals("Scala.js", "Scala.js".replace("JS", ""))
+    assertEquals("bb", "aa".replace("a", "b"))
+    assertEquals("-a-b-c-d-e-", "abcde".replace("", "-"))
+    assertEquals("foo", "".replace("", "foo"))
+    assertEquals("foo", "foo".replace("", ""))
+    assertEquals("ba", "aaa".replace("aa", "b"))
+    assertEquals("babar", "babar".replace("ba", "ba"))
+
+    // can tear surrogate pairs
+    assertEquals("foo\udd1e", "\ud834\udd1e".replace("\ud834", "foo"))
+    assertEquals("foo\ud834foo\udd1efoo", "\ud834\udd1e".replace("", "foo"))
+  }
+
+  @Test def matches(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: String.matches(regex) for WasmModule", true)
+  } {
     assertTrue("Scala.js".matches(".*js"))
     assertFalse("Scala.js".matches(".*JS"))
   }
 
-  @Test def split(): Unit = {
+  @Test def split(): Unit = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    assumeFalse("TODO: String.split(regex) for WasmModule", true)
+  } {
     assertArrayEquals(Array[AnyRef]("Sc", "l", ".js"), erased("Scala.js".split("a")))
     assertArrayEquals(Array[AnyRef]("a", "s", "d", "f"), erased("asdf".split("")))
     assertArrayEquals(Array[AnyRef]("a", "s", "d", "f", ""), erased("asdf".split("", -1)))
   }
 
   @Test def splitWithCharAsArgument(): Unit = {
-    assertArrayEquals(Array[AnyRef]("Scala", "js"), erased("Scala.js".split('.')))
-    for (i <- 0 to 32) {
-      val c = i.toChar
-      assertArrayEquals(Array[AnyRef]("blah", "blah", "blah", "blah"),
-          erased(s"blah${c}blah${c}blah${c}blah".split(c)))
+    linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+      assumeFalse("TODO: StringOps.split(char) for WasmModule", true)
+    } {
+      assertArrayEquals(Array[AnyRef]("Scala", "js"), erased("Scala.js".split('.')))
+      for (i <- 0 to 32) {
+        val c = i.toChar
+        assertArrayEquals(Array[AnyRef]("blah", "blah", "blah", "blah"),
+            erased(s"blah${c}blah${c}blah${c}blah".split(c)))
+      }
     }
   }
 
@@ -563,86 +716,100 @@ class StringTest {
   }
 
   @Test def regionMatches(): Unit = {
-    /* Ported from
+    // (these constant names have been crafted to have the same length)
+    val EqNever = 0 // never equal
+    val EqCaseI = 1 // equal if Case-Insensitive
+    val EqCaseS = 2 // equal even if Case-Sensitive
+
+    @noinline
+    def test(expected: Int, str: String,
+        toffset: Int, other: String, ooffset: Int, len: Int): Unit = {
+      val msg = s""""$str", $toffset, "$other", $ooffset, $len"""
+      val expectedCaseS = expected == EqCaseS
+      val expectedCaseI = expected != EqNever
+      assertEquals(msg, expectedCaseS, str.regionMatches(toffset, other, ooffset, len))
+      assertEquals(msg, expectedCaseS, str.regionMatches(false, toffset, other, ooffset, len))
+      assertEquals(msg, expectedCaseI, str.regionMatches(true, toffset, other, ooffset, len))
+    }
+
+    /* First, some tests ported from
      * https://github.com/gwtproject/gwt/blob/master/user/test/com/google/gwt/emultest/java/lang/StringTest.java
      */
-    val test = "abcdef"
 
-    assertTrue(test.regionMatches(1, "bcd", 0, 3))
-    assertTrue(test.regionMatches(1, "bcdx", 0, 3))
-    assertFalse(test.regionMatches(1, "bcdx", 0, 4))
-    assertFalse(test.regionMatches(1, "bcdx", 1, 3))
-    assertTrue(test.regionMatches(true, 0, "XAbCd", 1, 4))
-    assertTrue(test.regionMatches(true, 1, "BcD", 0, 3))
-    assertTrue(test.regionMatches(true, 1, "bCdx", 0, 3))
-    assertFalse(test.regionMatches(true, 1, "bCdx", 0, 4))
-    assertFalse(test.regionMatches(true, 1, "bCdx", 1, 3))
-    assertTrue(test.regionMatches(true, 0, "xaBcd", 1, 4))
+    test(EqCaseS, "abcdef", 1, "bcd", 0, 3)
+    test(EqCaseS, "abcdef", 1, "bcdx", 0, 3)
+    test(EqNever, "abcdef", 1, "bcdx", 0, 4)
+    test(EqNever, "abcdef", 1, "bcdx", 1, 3)
+    test(EqCaseI, "abcdef", 0, "XAbCd", 1, 4)
+    test(EqCaseI, "abcdef", 1, "BcD", 0, 3)
+    test(EqCaseI, "abcdef", 1, "bCdx", 0, 3)
+    test(EqNever, "abcdef", 1, "bCdx", 0, 4)
+    test(EqNever, "abcdef", 1, "bCdx", 1, 3)
+    test(EqCaseI, "abcdef", 0, "xaBcd", 1, 4)
 
-    val testU = test.toUpperCase()
-    assertTrue(testU.regionMatches(true, 0, "XAbCd", 1, 4))
-    assertTrue(testU.regionMatches(true, 1, "BcD", 0, 3))
-    assertTrue(testU.regionMatches(true, 1, "bCdx", 0, 3))
-    assertFalse(testU.regionMatches(true, 1, "bCdx", 0, 4))
-    assertFalse(testU.regionMatches(true, 1, "bCdx", 1, 3))
-    assertTrue(testU.regionMatches(true, 0, "xaBcd", 1, 4))
+    test(EqCaseI, "ABCDEF", 0, "XAbCd", 1, 4)
+    test(EqCaseI, "ABCDEF", 1, "BcD", 0, 3)
+    test(EqCaseI, "ABCDEF", 1, "bCdx", 0, 3)
+    test(EqNever, "ABCDEF", 1, "bCdx", 0, 4)
+    test(EqNever, "ABCDEF", 1, "bCdx", 1, 3)
+    test(EqCaseI, "ABCDEF", 0, "xaBcd", 1, 4)
 
-    if (!executingInJVMOnLowerThanJDK(17)) {
-      // #5283 Case folding is done by code point
+    // Case-insensitivy takes Unicode into account
 
-      /* Letters from the Warang Citi script.
-       * "𑢹𑣗𑣁𑣜𑣊 𑣏𑣂𑣕𑣂" is the native name for "Warang Citi"
-       * Note that indices are expressed in chars, not in code points.
-       * For example, the chars [2:6) represent the code points [1:3) in these tests.
-       */
-      assertFalse(
-          // "𑢹𑣗𑣁𑣜𑣊"[0:4) != "𑣙𑣗𑣁𑣜𑢹"[0:4) case-sensitive
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".regionMatches(
-              false, 0, "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca", 0, 4))
-      assertTrue(
-          // "𑢹𑣗𑣁𑣜𑣊"[2:6) == "𑣙𑣗𑣁𑣜𑢹"[2:6) case-sensitive
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".regionMatches(
-              false, 2, "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca", 2, 4))
-      assertTrue(
-          // "𑢹𑣗𑣁𑣜𑣊"[0:4) == "𑣙𑣗𑣁𑣜𑢹"[0:4) case-insensitive
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".regionMatches(
-              true, 0, "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca", 0, 4))
-      assertTrue(
-          // "𑢹𑣗𑣁𑣜𑣊"[2:6) == "𑣙𑣗𑣁𑣜𑢹"[2:6) case-insensitive
-          "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca".regionMatches(
-              true, 2, "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca", 2, 4))
-    }
+    test(EqCaseI, "ghij", 1, "PrHİK", 2, 2)
+    test(EqCaseI, "ghij", 1, "PrHıK", 2, 2)
+    test(EqCaseS, "Ghij", 0, "aGrHİK", 1, 1)
+
+    // #5283 Case folding is done by code point
+
+    /* Letters from the Warang Citi script.
+     * "𑢹𑣗𑣁𑣜𑣊 𑣏𑣂𑣕𑣂" is the native name for "Warang Citi"
+     * Note that indices are expressed in chars, not in code points.
+     * For example, the chars [2:6) represent the code points [1:3) in these tests.
+     */
+
+    // "𑢹𑣗𑣁𑣜𑣊"[0:4) <-> "𑣙𑣗𑣁𑣜𑢹"[0:4) equal only if case-insensitive
+    test(
+        EqCaseI,
+        "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca", 0,
+        "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca", 0, 4)
+
+    // "𑢹𑣗𑣁𑣜𑣊"[2:6) <-> "𑣙𑣗𑣁𑣜𑢹"[2:6) always equal
+    test(
+        EqCaseS,
+        "\ud806\udcb9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca", 2,
+        "\ud806\udcd9\ud806\udcd7\ud806\udcc1\ud806\udcdc\ud806\udcca", 2, 4)
 
     /* If len is negative, you must return true in some cases. See
      * http://docs.oracle.com/javase/8/docs/api/java/lang/String.html#regionMatches-boolean-int-java.lang.String-int-int-
      */
 
     // four cases that are false, irrelevant of sign of len nor the value of the other string
-    assertFalse(test.regionMatches(-1, test, 0, -4))
-    assertFalse(test.regionMatches(0, test, -1, -4))
-    assertFalse(test.regionMatches(100, test, 0, -4))
-    assertFalse(test.regionMatches(0, test, 100, -4))
+    test(EqNever, "abcdef", -1, "abcdef", 0, -4)
+    test(EqNever, "abcdef", 0, "abcdef", -1, -4)
+    test(EqNever, "abcdef", 100, "abcdef", 0, -4)
+    test(EqNever, "abcdef", 0, "abcdef", 100, -4)
 
     // offset + len > length
-    assertFalse(test.regionMatches(3, "defg", 0, 4)) // on receiver string
-    assertFalse(test.regionMatches(3, "abcde", 3, 3)) // on other string
-    assertFalse(test.regionMatches(Int.MaxValue, "ab", 0, 1)) // #4878 overflow, large toffset
-    assertFalse(test.regionMatches(0, "ab", Int.MaxValue, 1)) // #4878 overflow, large ooffset
-    assertFalse(test.regionMatches(1, "ab", 1, Int.MaxValue)) // #4878 overflow, large len
-    assertFalse(test.regionMatches(true, 3, "defg", 0, 4)) // on receiver string
-    assertFalse(test.regionMatches(true, 3, "abcde", 3, 3)) // on other string
-    assertFalse(test.regionMatches(true, Int.MaxValue, "ab", 0, 1)) // #4878 overflow, large toffset
-    assertFalse(test.regionMatches(true, 0, "ab", Int.MaxValue, 1)) // #4878 overflow, large ooffset
-    assertFalse(test.regionMatches(true, 1, "ab", 1, Int.MaxValue)) // #4878 overflow, large len
+    test(EqNever, "abcdef", 3, "defg", 0, 4) // on receiver string
+    test(EqNever, "abcdef", 3, "abcde", 3, 3) // on other string
+    test(EqNever, "abcdef", Int.MaxValue, "ab", 0, 1) // #4878 overflow, large toffset
+    test(EqNever, "abcdef", 0, "ab", Int.MaxValue, 1) // #4878 overflow, large ooffset
+    test(EqNever, "abcdef", 1, "ab", 1, Int.MaxValue) // #4878 overflow, large len
+    test(EqNever, "abcdef", 3, "defg", 0, 4) // on receiver string
+    test(EqNever, "abcdef", 3, "abcde", 3, 3) // on other string
+    test(EqNever, "abcdef", Int.MaxValue, "ab", 0, 1) // #4878 overflow, large toffset
+    test(EqNever, "abcdef", 0, "ab", Int.MaxValue, 1) // #4878 overflow, large ooffset
+    test(EqNever, "abcdef", 1, "ab", 1, Int.MaxValue) // #4878 overflow, large len
 
     // the strange cases that are true
-    assertTrue(test.regionMatches(0, test, 0, -4))
-    assertTrue(test.regionMatches(1, "bcdx", 0, -4))
-    assertTrue(test.regionMatches(1, "bcdx", 1, -3))
-    assertTrue(test.regionMatches(true, 1, "bCdx", 0, -4))
-    assertTrue(test.regionMatches(true, 1, "bCdx", 1, -3))
-    assertTrue(testU.regionMatches(true, 1, "bCdx", 0, -4))
-    assertTrue(testU.regionMatches(true, 1, "bCdx", 1, -3))
+    test(EqCaseS, "abcdef", 0, "abcdef", 0, -4)
+    test(EqCaseS, "abcdef", 1, "bcdx", 0, -4)
+    test(EqCaseS, "abcdef", 1, "bcdx", 1, -3)
+    test(EqCaseS, "abcdef", 1, "bCdx", 0, -4)
+    test(EqCaseS, "abcdef", 1, "bCdx", 1, -3)
+    test(EqCaseS, "ABCDEF", 1, "bCdx", 0, -4)
+    test(EqCaseS, "ABCDEF", 1, "bCdx", 1, -3)
   }
 
   @Test def trim(): Unit = {
@@ -701,35 +868,351 @@ class StringTest {
     assertTrue(compare("Java", "Scala") < 0)
   }
 
+  @Test def repeat(): Unit = {
+    assertThrows(classOf[IllegalArgumentException], "".repeat(-1))
+    assertTrue("".repeat(0) == "")
+    assertTrue("".repeat(1) == "")
+    assertTrue("".repeat(100) == "")
+
+    val str = "a_"
+    assertThrows(classOf[IllegalArgumentException], str.repeat(-1))
+    assertTrue(str.repeat(0) == "")
+    assertTrue(str.repeat(1) == "a_")
+    assertTrue(str.repeat(3) == "a_a_a_")
+    assertTrue(str.repeat(10) == List.fill(10)(str).mkString(""))
+    assertTrue(str.repeat(100) == List.fill(100)(str).mkString(""))
+    assertTrue(str.repeat(1000) == List.fill(1000)(str).mkString(""))
+  }
+
+  @Test def strip(): Unit = {
+    assertEquals("", "".strip())
+    assertEquals("", " ".strip())
+    assertEquals("", "  ".strip())
+    assertEquals("", "   ".strip())
+    assertEquals("", (" " * 1000).strip())
+    assertEquals("\u0394", "\u0394".strip())
+    assertEquals("a", "a ".strip())
+    assertEquals("a", " a".strip())
+    assertEquals("a", " a ".strip())
+    assertEquals("a", "  a ".strip())
+    assertEquals("a", " a  ".strip())
+    assertEquals("a", "  a  ".strip())
+    assertEquals("a b", " a b ".strip())
+    assertEquals("a  b", " a  b ".strip())
+    assertEquals("a_", "a_".strip())
+    assertEquals("a_", " a_".strip())
+    assertEquals("a_", " a_ ".strip())
+    assertEquals("a_", " a_ ".strip())
+
+    assertEquals("A", "\u2028 A \u2028".strip())
+    assertEquals("A", "\u2029 A \u2029".strip())
+    assertEquals("A", "\u2004 A \u2004".strip())
+    assertEquals("A", "\u200A A \u200A".strip())
+    assertEquals("A", "\u3000 A \u3000".strip())
+    assertEquals("A", "\u200A \u3000 A \u2028 \u2029 \u2004 ".strip())
+  }
+
+  @Test def stripLeading(): Unit = {
+    assertEquals("", "".stripLeading())
+    assertEquals("", " ".stripLeading())
+    assertEquals("", "  ".stripLeading())
+    assertEquals("", "   ".stripLeading())
+    assertEquals("", (" " * 1000).stripLeading())
+    assertEquals("\u0394", "\u0394".stripLeading())
+    assertEquals("a ", "a ".stripLeading())
+    assertEquals("a", " a".stripLeading())
+    assertEquals("a ", " a ".stripLeading())
+    assertEquals("a ", "  a ".stripLeading())
+    assertEquals("a  ", " a  ".stripLeading())
+    assertEquals("a  ", "  a  ".stripLeading())
+    assertEquals("a b ", " a b ".stripLeading())
+    assertEquals("a  b ", " a  b ".stripLeading())
+    assertEquals("a_", "a_".stripLeading())
+    assertEquals("a_", " a_".stripLeading())
+    assertEquals("a_ ", " a_ ".stripLeading())
+    assertEquals("a_ ", " a_ ".stripLeading())
+    assertEquals("A", " \t\n\r\f\u001C\u001D\u001E\u001FA".stripLeading())
+
+    assertEquals("A ", "\u2028 A ".stripLeading())
+    assertEquals("A ", "\u2029 A ".stripLeading())
+    assertEquals("A ", "\u2004 A ".stripLeading())
+    assertEquals("A ", "\u200A A ".stripLeading())
+    assertEquals("A ", "\u3000 A ".stripLeading())
+    assertEquals("A ", "\u2028 \u2029 \u2004 \u200A \u3000 A ".stripLeading())
+  }
+
+  @Test def stripTrailing(): Unit = {
+    assertEquals("", "".stripTrailing())
+    assertEquals("", " ".stripTrailing())
+    assertEquals("", "  ".stripTrailing())
+    assertEquals("", "   ".stripTrailing())
+    assertEquals("", (" " * 1000).stripTrailing())
+    assertEquals("\u0394", "\u0394".stripTrailing())
+    assertEquals("a", "a ".stripTrailing())
+    assertEquals(" a", " a".stripTrailing())
+    assertEquals(" a", " a ".stripTrailing())
+    assertEquals("  a", "  a ".stripTrailing())
+    assertEquals(" a", " a  ".stripTrailing())
+    assertEquals("  a", "  a  ".stripTrailing())
+    assertEquals(" a b", " a b ".stripTrailing())
+    assertEquals(" a  b", " a  b ".stripTrailing())
+    assertEquals("a_", "a_".stripTrailing())
+    assertEquals(" a_", " a_".stripTrailing())
+    assertEquals(" a_", " a_ ".stripTrailing())
+    assertEquals(" a_", " a_ ".stripTrailing())
+    assertEquals("A", "A \t\n\r\f\u001C\u001D\u001E\u001F".stripTrailing())
+
+    assertEquals(" A", " A \u2028".stripTrailing())
+    assertEquals(" A", " A \u2029".stripTrailing())
+    assertEquals(" A", " A \u2004".stripTrailing())
+    assertEquals(" A", " A \u200A".stripTrailing())
+    assertEquals(" A", " A \u3000".stripTrailing())
+    assertEquals(" A", " A \u2028 \u2029 \u2004 \u200A \u3000".stripTrailing())
+  }
+
+  @Test def isBlank(): Unit = {
+    assertFalse("a".isBlank())
+    assertFalse(" a".isBlank())
+    assertFalse("\u00A0".isBlank())
+    assertFalse("\u2007".isBlank())
+    assertFalse("\u202F".isBlank())
+
+    // from unicode: "Separator: Space, Line, Paragraph"
+    assertTrue("\u2028".isBlank())
+    assertTrue("\u2029".isBlank())
+    assertTrue("\u2004".isBlank())
+    assertTrue("\u200A".isBlank())
+    assertTrue("\u3000".isBlank())
+    assertTrue("\u2028 \u2029 \u2004 \u200A \u3000".isBlank())
+
+    assertTrue("\t".isBlank())
+    assertTrue("\n".isBlank())
+    assertTrue("\u000B".isBlank())
+    assertTrue("\f".isBlank())
+    assertTrue("\r".isBlank())
+    assertTrue("\u001C".isBlank())
+    assertTrue("\u001D".isBlank())
+    assertTrue("\u001E".isBlank())
+    assertTrue("\u001F".isBlank())
+    assertTrue("".isBlank())
+    assertTrue(" ".isBlank())
+    assertTrue("  ".isBlank())
+    assertTrue(" \t\n\r\f\u001C\u001D\u001E\u001F".isBlank())
+    assertTrue((" " * 1000).isBlank())
+  }
+
   @Test def indent(): Unit = {
-    assertEquals("  test\n", "test".indent(2))
-    assertEquals("  test\n", "test\n".indent(2))
-    // add newline at the end
-    assertEquals("Hello\nWorld\n", "Hello\nWorld".indent(0))
-    assertEquals("Hello\nWorld\n", "Hello\nWorld\n".indent(0))
-    assertEquals("    Hello\n    World\n", "Hello\nWorld".indent(4))
-
-    // negative
-    assertEquals("  Hello\nWorld\n", "    Hello\n  World".indent(-2))
-    assertEquals("Hello\nWorld\n", "  Hello\n World".indent(-2))
-    assertEquals("Hello\nWorld\n", " Hello\n World".indent(-2))
-
-    // empty lines
-    assertEquals("  Hello\n  \n  World\n", "Hello\n\nWorld".indent(2))
-    assertEquals("  \n  Hello\n  World\n", "\nHello\nWorld".indent(2))
-    assertEquals("  \n", "\n".indent(2))
-    assertEquals("  \n  \n", "\n\n".indent(2))
-
-    assertEquals("", "".indent(2))
+    assertEquals("", "".indent(1))
     assertEquals("", "".indent(0))
-    assertEquals("", "".indent(-2))
+    assertEquals("", "".indent(-1))
+    assertEquals(" \n", "\n".indent(1))
+    assertEquals("\n", "\n".indent(0))
+    assertEquals("\n", "\n".indent(-1))
+
+    // indent adds the extra new line due to JDK normalization requirements
+    assertEquals("  abc\n", "abc".indent(2))
+    assertEquals(" abc\n", "abc".indent(1))
+    assertEquals("abc\n", "abc".indent(0))
+    assertEquals("abc\n", "abc".indent(-1))
+    assertEquals("abc\n", "abc".indent(-2))
+    assertEquals("     a\n       b\n", "a\n  b\n".indent(5))
+    assertEquals("a\n  b\n", "a\n  b\n".indent(0))
+    assertEquals("a\nb\n", "a\n  b\n".indent(-5))
+    assertEquals("      \n", "      ".indent(0))
+    assertEquals("            \n", "      ".indent(6))
+    assertEquals("\n", "      ".indent(-6))
+    assertEquals(" \n", "   ".indent(-2))
+    assertEquals("  \n", "        ".indent(-6))
+
+    assertEquals("  a\n  \n  c\n", "a\n\nc".indent(2))
+    assertEquals("  abc\n  def\n", "abc\ndef".indent(2))
+    assertEquals("  abc\n  def\n  \n  \n  \n  a\n", "abc\ndef\n\n\n\na".indent(2))
+
+    assertEquals(" \n  \n", "\n \n".indent(1))
+    assertEquals("  \n  \n  \n", " \n \n ".indent(1))
+    assertEquals(" \n \n \n \n", "\n\n\n\n".indent(1))
+    assertEquals(" 0\n A\n B\n C\n D\n", "0\r\nA\r\nB\r\nC\r\nD".indent(1))
+    assertEquals(" 0\n A\n B\n C\n D\n", "0\rA\rB\rC\rD".indent(1))
+
+    assertEquals("  \n  \n  \n", "\r\r\n\n".indent(2))
+    assertEquals("  \n  \n  \n  \n", "\r\r\r\r".indent(2))
+    assertEquals("  \n  \n", "\r\n\r\n".indent(2))
+    assertEquals("\n\n\n", "\r\n\n\n".indent(-1))
+    assertEquals("\n\n\n", "\r\n\n\n".indent(0))
+
+    // non-U+0020 WS
+    assertEquals(
+        "  \u2028 \u2029 \u2004 \u200a \u3000 \n", "\u2028 \u2029 \u2004 \u200A \u3000 ".indent(2))
+    assertEquals("\u2029 \u2004 \u200A \u3000 \n", "\u2028 \u2029 \u2004 \u200A \u3000 ".indent(-2))
+    assertEquals(
+        "\u2028 \u2029 \u2004 \u200A \u3000 \n", "\u2028 \u2029 \u2004 \u200A \u3000 ".indent(0))
+
+  }
+
+  @Test def transform(): Unit = {
+    assertEquals("", "".transform(x => x))
+    assertEquals("abcabc", "abc".transform(_ * 2))
+    assertEquals("bar", "foo".transform(_ => "bar"))
   }
 
   @Test def stripIndent(): Unit = {
-    assertEquals("Hello\nWorld\n", "Hello    \nWorld\n".stripIndent())
-    assertEquals("Hello\nWorld", "Hello    \nWorld".stripIndent())
-    assertEquals("Hello\nWorld\n", "Hello\nWorld\n".stripIndent())
-    assertEquals("Hello\n  World\n", "Hello\n  World  \n".stripIndent())
+    // single line indents
+    assertEquals("", "".stripIndent())
+    assertEquals("", " ".stripIndent())
+    assertEquals("-", "-".stripIndent())
+    assertEquals("-", " -".stripIndent())
+    assertEquals("-", "   -".stripIndent())
+    assertEquals("-", "   -   ".stripIndent())
+    assertEquals("", "  ".stripIndent())
+
+    // new line normalization
+    assertEquals("\n", "\n".stripIndent())
+    assertEquals("\n", " \n".stripIndent())
+    assertEquals("\n", " \n ".stripIndent())
+    assertEquals("\n\n", "\n\n".stripIndent())
+    assertEquals("\n\n\n", "\n\n\n".stripIndent())
+    assertEquals("\n\n", "\n  \n".stripIndent())
+    assertEquals("  A\n  B\n\n", "  A\n  B\r \n".stripIndent())
+    assertEquals("  A\n  B\n", "  A\n  B\r\n".stripIndent())
+    assertEquals("  A\n  B\n", "  A\n  B\n".stripIndent())
+    assertEquals("A\nB", "  A\n  B".stripIndent())
+    assertEquals("\n\n", "\n  \n    ".stripIndent())
+    assertEquals("\n  A\n  B\n", "  \n  A\n  B  \n".stripIndent())
+    assertEquals("\nA\nB", "  \nA  \nB".stripIndent())
+    assertEquals("A\nA\nB", "A  \nA  \nB".stripIndent())
+    assertEquals("A\nA\nA\nA", "  A\n  A\n  A\n  A".stripIndent())
+    assertEquals("A\nA\nA\nA", "  A\n  A\n  A\n  A ".stripIndent())
+    assertEquals("__\nABC\n Ac\nA", "  __  \n  ABC  \n   Ac\n  A  ".stripIndent())
+
+    // variable indents
+    assertEquals("A\n B\n  C\n   D\n    E\n", "A\n B\n  C\n   D\n    E\n     ".stripIndent())
+    assertEquals("    A\n   B\n  C\n   D\n    E\n", "    A\n   B\n  C\n   D\n    E\n".stripIndent())
+    assertEquals("    A\nB\n\n", "    A\nB\n  \n".stripIndent())
+    assertEquals("  A\n    B\n  C\n", "  A\n    B\n  C\n".stripIndent())
+
+    // variable indents (no trailing new line)
+    assertEquals("A\n B\n  C\n   D\n    E", "A\n B\n  C\n   D\n    E".stripIndent())
+    assertEquals("  A\n B\nC\n D\n  E", "    A\n   B\n  C\n   D\n    E".stripIndent())
+    assertEquals("    A\nB", "    A\nB".stripIndent())
+    assertEquals("A\n  B\nC", "  A\n    B\n  C".stripIndent())
+
+    // blank lines are replaced by the empty string (even if longer than the indent)
+    assertEquals("A\n\nB", "  A\n          \n  B".stripIndent())
+    assertEquals("A\n\nB", "A\n          \nB".stripIndent())
+
+    // alternative WS and tabs
+    assertEquals(
+        "A\n\u2028B\n\u2028C\n\u2028\u2028D\n\u2028\u2028\u2028E",
+        "A\n\u2028B\n\u2028C\u2028\n\u2028\u2028D\u2028\n\u2028\u2028\u2028E \u2028".stripIndent())
+    assertEquals(
+        "\u2028 A\n B\nC\n\n  E",
+        "\u2029 \u2028 A\n   B\n\u3000 C \u2028\n \t\n \u2004  E".stripIndent())
+    assertEquals("    A\nB", "    A\t\nB".stripIndent())
+    assertEquals("\tA\n  B\nC", "\t\tA\t\n   B\n\tC".stripIndent())
+    assertEquals("A\n B\nC", "\tA\n\t B\t\n\tC".stripIndent())
+
+    // leading/trailing WS
+    assertEquals("A\nB\n", " A\n B\n ".stripIndent())
+    assertEquals("A\nB\n", " A\n B\n  ".stripIndent())
+    assertEquals("  A\n  B\n", "  A\n  B\n".stripIndent())
+    assertEquals(" A\n B\n", "  A\n  B\n ".stripIndent())
+    assertEquals("A\nB\n", "  A\n  B\n  ".stripIndent())
+    assertEquals("A\nB\n", "  A\n  B\n   ".stripIndent())
+    assertEquals(" A\n B\n", "   A\n   B\n  ".stripIndent())
+
+    assertEquals("\n", "    \n".stripIndent())
+    assertEquals("\n", "   \n".stripIndent())
+    assertEquals("\n", "  \n ".stripIndent())
+    assertEquals("\n", " \n  ".stripIndent())
+    assertEquals("\n", "\n   ".stripIndent())
+    assertEquals("\n", " \n".stripIndent())
+    assertEquals("\n", "  \n ".stripIndent())
+    assertEquals("\n", "   \n  ".stripIndent())
+    assertEquals("\n", "    \n   ".stripIndent())
+    assertEquals("\n", "  \n".stripIndent())
+    assertEquals("\n", "  \n ".stripIndent())
+    assertEquals("\n", "  \n  ".stripIndent())
+    assertEquals("\n", "  \n   ".stripIndent())
+  }
+
+  @Test def translateEscapes(): Unit = {
+
+    // bad escapes
+    assertThrows(classOf[IllegalArgumentException], "\\u2022".translateEscapes())
+    assertThrows(classOf[IllegalArgumentException], """\z""".translateEscapes())
+    assertThrows(classOf[IllegalArgumentException], """\_""".translateEscapes())
+    assertThrows(classOf[IllegalArgumentException], """\999""".translateEscapes())
+    assertThrows(classOf[IllegalArgumentException], """\""".translateEscapes())
+    assertThrows(classOf[IllegalArgumentException], """\ """.translateEscapes())
+    assertThrows(classOf[IllegalArgumentException], """ \""".translateEscapes())
+    assertThrows(classOf[IllegalArgumentException], """\_\""".translateEscapes())
+    assertThrows(classOf[IllegalArgumentException], """\n\""".translateEscapes())
+    assertThrows(classOf[IllegalArgumentException], """foo\""".translateEscapes())
+
+    def oct(s: String): Char = Integer.parseInt(s, 8).toChar
+
+    // octals
+    assertEquals(s"${oct("333")}", """\333""".translateEscapes())
+    assertEquals(s"${oct("12")}", """\12""".translateEscapes())
+    assertEquals(s"${oct("77")}", """\77""".translateEscapes())
+    assertEquals(s"${oct("42")}", """\42""".translateEscapes())
+    assertEquals(s"${oct("0")}", """\0""".translateEscapes())
+    assertEquals(s"${oct("00")}", """\00""".translateEscapes())
+    assertEquals(s"${oct("000")}", """\000""".translateEscapes())
+    assertEquals(s" ${oct("333")}_${oct("333")} ", """ \333_\333 """.translateEscapes())
+    assertEquals(s" ${oct("12")}_${oct("12")} ", """ \12_\12 """.translateEscapes())
+    assertEquals(s" ${oct("77")}_${oct("77")} ", """ \77_\77 """.translateEscapes())
+    assertEquals(s" ${oct("42")}_${oct("42")} ", """ \42_\42 """.translateEscapes())
+    assertEquals(s" ${oct("0")}_${oct("0")} ", """ \0_\0 """.translateEscapes())
+    assertEquals(s" ${oct("00")}_${oct("00")} ", """ \00_\00 """.translateEscapes())
+    assertEquals(s" ${oct("000")}_${oct("000")} ", """ \000_\000 """.translateEscapes())
+    assertEquals(s"\t${oct("12")}${oct("34")}${oct("56")}${oct("7")} 89",
+        """\t\12\34\56\7 89""".translateEscapes())
+    assertEquals(s" ${oct("111")}1 ", """ \1111 """.translateEscapes())
+    assertEquals(s" ${oct("54")}11 ", """ \5411 """.translateEscapes())
+    assertEquals(s" ${oct("1")}92 ", """ \192 """.translateEscapes())
+    assertEquals(s" ${oct("12")}81 ", """ \1281 """.translateEscapes())
+
+    // don't discard CR/LF if not preceded by \
+    assertEquals("\r", "\r".translateEscapes())
+    assertEquals("\n", "\n".translateEscapes())
+    assertEquals("\r\n", "\r\n".translateEscapes())
+    assertEquals(" \r \n ", " \r \n ".translateEscapes())
+    assertEquals(" \r\n ", " \r\n ".translateEscapes())
+
+    // do discard otherwise
+    assertEquals("", "\\\n".translateEscapes())
+    assertEquals("", "\\\r".translateEscapes())
+    assertEquals("", "\\\r\n".translateEscapes())
+    assertEquals("", "\\\n\\\n".translateEscapes())
+    assertEquals("", "\\\r\\\n".translateEscapes())
+    assertEquals(" ", "\\\n \\\n".translateEscapes())
+    assertEquals("  ", " \\\n\\\n ".translateEscapes())
+    assertEquals("   ", "   \\\n".translateEscapes())
+
+    // expected should look syntactically equivalent to actual but in normal quotes
+    assertEquals("", """""".translateEscapes())
+    assertEquals(" ", """ """.translateEscapes())
+    assertEquals("\u2022", """•""".translateEscapes())
+    assertEquals("\t\n", """\t\n""".translateEscapes())
+    assertEquals("\r\n", """\r\n""".translateEscapes())
+    assertEquals("\n\n", """\n\n""".translateEscapes())
+    assertEquals("\n\n\n\n0\n\n\n\n0\n\n\n\naaaa\n\n\\",
+        """\n\n\n\n0\n\n\n\n0\n\n\n\naaaa\n\n\\""".translateEscapes())
+    assertEquals("a\nb\nc\nd\ne\nf\t", """a\nb\nc\nd\ne\nf\t""".translateEscapes())
+    assertEquals("\na", """\na""".translateEscapes())
+    assertEquals("\na\n", """\na\n""".translateEscapes())
+    assertEquals("a\n", """a\n""".translateEscapes())
+    assertEquals("a\nb", """a\nb""".translateEscapes())
+    assertEquals("a\nb\n", """a\nb\n""".translateEscapes())
+    assertEquals("abcd", """abcd""".translateEscapes())
+    assertEquals("\"\' \r\f\n\t\b\\\"\' \r\f\n\t\b\"",
+        """\"\'\s\r\f\n\t\b\\\"\'\s\r\f\n\t\b\"""".translateEscapes())
+    assertEquals("\\\\", """\\\\""".translateEscapes())
+    assertEquals("\\abcd", """\\abcd""".translateEscapes())
+    assertEquals("abcd\\", """abcd\\""".translateEscapes())
+    assertEquals("\\abcd\\", """\\abcd\\""".translateEscapes())
+    assertEquals("\\\\\\", """\\\\\\""".translateEscapes())
   }
 
   @inline private def erased(array: Array[String]): Array[AnyRef] =

@@ -23,7 +23,6 @@ import org.scalajs.ir.Trees._
 import org.scalajs.ir.Types._
 import org.scalajs.ir.WellKnownNames._
 
-import org.scalajs.linker.Nullables._
 import org.scalajs.linker.interface.CheckedBehavior
 import org.scalajs.linker.backend.emitter.Transients
 
@@ -36,6 +35,7 @@ import org.scalajs.linker.backend.webassembly.Types.{FunctionType => Sig}
 import org.scalajs.linker.backend.javascript.{Trees => js}
 
 import EmbeddedConstants._
+import SpecialNames._
 import SWasmGen._
 import VarGen._
 import TypeTransformer._
@@ -133,18 +133,16 @@ object FunctionEmitter {
         List(preSuperEnvType)
       )
 
-      emitter.withNoExceptionHandler {
-        emitter.returnWithNPEScope() {
-          emitter.genBlockStats(ctorBody.beforeSuper) {
-            // Build and return the preSuperEnv struct
-            for (varDef <- preSuperDecls) {
-              val localID = (emitter.lookupLocal(varDef.name.name): @unchecked) match {
-                case VarStorage.Local(localID) => localID
-              }
-              emitter.fb += wa.LocalGet(localID)
+      emitter.returnWithNPEScope() {
+        emitter.genBlockStats(ctorBody.beforeSuper) {
+          // Build and return the preSuperEnv struct
+          for (varDef <- preSuperDecls) {
+            val localID = (emitter.lookupLocal(varDef.name.name): @unchecked) match {
+              case VarStorage.Local(localID) => localID
             }
-            emitter.fb += wa.StructNew(preSuperEnvStructTypeID)
+            emitter.fb += wa.LocalGet(localID)
           }
+          emitter.fb += wa.StructNew(preSuperEnvStructTypeID)
         }
       }
 
@@ -285,7 +283,6 @@ object FunctionEmitter {
 
   private val ObjectRef = ClassRef(ObjectClass)
   private val BoxedStringRef = ClassRef(BoxedStringClass)
-  private val toStringMethodName = MethodName("toString", Nil, BoxedStringRef)
   private val equalsMethodName = MethodName("equals", List(ObjectRef), BooleanRef)
   private val compareToMethodName = MethodName("compareTo", List(ObjectRef), IntRef)
 
@@ -330,40 +327,14 @@ private class FunctionEmitter private (
   private val coreSpec = ctx.coreSpec
   import coreSpec.semantics
 
-  private var currentExceptionHandler: Nullable[Option[wanme.LabelID]] = null
+  private val useCustomDescriptors = coreSpec.wasmFeatures.experimentalUseCustomDescriptors
+
   private var currentNPELabel: Option[wanme.LabelID] = None
   private var closureIdx: Int = 0
   private var currentEnv: Env = paramsEnv
 
   private def newTargetStorage: VarStorage.Local =
     _newTargetStorage.getOrElse(throw new Error("Cannot access new.target in this context."))
-
-  /** Generates code that forwards an exception from a function call that always throws.
-   *
-   *  After this codegen, the stack is in a stack-polymorphic context.
-   */
-  private def genForwardThrowAlways(): Unit = {
-    currentExceptionHandler.nn match {
-      case None =>
-        fb += wa.Unreachable
-      case Some(handler) =>
-        fb += wa.Br(handler)
-    }
-  }
-
-  /** Generates code that possibly forwards an exception from the previous function call.
-   *
-   *  The stack is not altered by this codegen.
-   */
-  private def genForwardThrow(): Unit = {
-    currentExceptionHandler.nn match {
-      case None =>
-        ()
-      case Some(handler) =>
-        fb += wa.GlobalGet(genGlobalID.isThrowing)
-        fb += wa.BrIf(handler)
-    }
-  }
 
   /** Opens a new scope in which NPEs can be thrown by jumping to the NPE label.
    *
@@ -417,7 +388,7 @@ private class FunctionEmitter private (
         fb += wa.Br(noNPELabel)
         fb += wa.End // npeLabel
         fb += wa.Call(genFunctionID.throwNullPointerException)
-        genForwardThrowAlways()
+        fb += wa.Unreachable
         fb += wa.End // noNPELabel
       }
 
@@ -460,7 +431,7 @@ private class FunctionEmitter private (
         fb += wa.Return
         fb += wa.End // npeLabel
         fb += wa.Call(genFunctionID.throwNullPointerException)
-        genForwardThrowAlways()
+        fb += wa.Unreachable
       }
 
       currentNPELabel = savedNPELabel
@@ -582,40 +553,10 @@ private class FunctionEmitter private (
   private def markPosition(tree: Tree): Unit =
     markPosition(tree.pos)
 
-  def withNoExceptionHandler(genBody: => Unit): Unit = {
-    assert(currentExceptionHandler == null)
-    currentExceptionHandler = None
-    genBody
-    currentExceptionHandler = null
-  }
-
   def genBody(tree: Tree, expectedType: Type): Unit = {
-    assert(currentExceptionHandler == null)
-
-    if (coreSpec.wasmFeatures.exceptionHandling) {
-      currentExceptionHandler = None
-      returnWithNPEScope() {
-        genTree(tree, expectedType)
-      }
-    } else {
-      fb.block() { propagateExceptionLabel =>
-        currentExceptionHandler = Some(propagateExceptionLabel)
-
-        returnWithNPEScope() {
-          genTree(tree, expectedType)
-          fb += wa.Return
-        }
-      }
-
-      /* Propagate the exception to the caller.
-       * `isThrowing` and `thrownException` are already set, but we need to
-       * synthesize a fake result.
-       */
-      if (expectedType != VoidType && expectedType != NothingType)
-        fb += SWasmGen.genZeroOf(expectedType)
+    returnWithNPEScope() {
+      genTree(tree, expectedType)
     }
-
-    currentExceptionHandler = null
   }
 
   def genTreeAuto(tree: Tree): Unit =
@@ -668,6 +609,8 @@ private class FunctionEmitter private (
       case t: ApplyStatically    => genApplyStatically(t)
       case t: Apply              => genApply(t)
       case t: ApplyStatic        => genApplyStatic(t)
+      case t: WitFunctionApply   => genWitFunctionApply(t)
+      case t: ApplyWasmImport    => genApplyWasmImport(t)
       case t: ApplyDynamicImport => genApplyDynamicImport(t)
       case t: ApplyTypedClosure  => genApplyTypedClosure(t)
       case t: IsInstanceOf       => genIsInstanceOf(t)
@@ -728,9 +671,6 @@ private class FunctionEmitter private (
       // Transients (only generated by the optimizer)
       case t: Transient => genTransient(t)
 
-      // Component Model
-      case t: WitFunctionApply => genWitFunctionApply(t)
-
       case _:JSSuperConstructorCall | _:LinkTimeProperty | _:LinkTimeIf |
           _:NewLambda =>
         throw new AssertionError(s"Invalid tree: $tree")
@@ -759,7 +699,8 @@ private class FunctionEmitter private (
             expectedType match {
               case ClassType(BoxedStringClass, true, _) if ctx.hasJSInterop =>
                 fb += wa.ExternConvertAny
-              case _ => ()
+              case _ =>
+                ()
             }
           case ByteType | ShortType =>
             fb += wa.RefI31
@@ -768,9 +709,9 @@ private class FunctionEmitter private (
              * We implement them with real Wasm classes following the correct
              * vtable. Upcasting wraps a primitive into the corresponding class.
              */
-            genBox(watpe.Int32, SpecialNames.CharBoxClass)
+            genBoxCharOrLong(fb, watpe.Int32, BoxedCharacterClass)
           case LongType =>
-            genBox(watpe.Int64, SpecialNames.LongBoxClass)
+            genBoxCharOrLong(fb, watpe.Int64, BoxedLongClass)
           case VoidType | NothingType =>
             throw new AssertionError(s"Unexpected adaptation from $primType to $expectedType")
           case _ =>
@@ -783,13 +724,11 @@ private class FunctionEmitter private (
              */
             fb += wa.Call(genFunctionID.box(primType.primRef))
         }
-
       case (StringType | ClassType(BoxedStringClass, _, _), _) =>
-        if (ctx.hasJSInterop) {
-          expectedType match {
-            case ClassType(BoxedStringClass, _, _) => ()
-            case _                                 => fb += wa.AnyConvertExtern
-          }
+        expectedType match {
+          case ClassType(BoxedStringClass, _, _) => ()
+          case _ if ctx.hasJSInterop             => fb += wa.AnyConvertExtern
+          case _                                 => ()
         }
       case _ =>
         ()
@@ -866,12 +805,10 @@ private class FunctionEmitter private (
             genCheckNonNullFor(array)
 
             def genRhs(): Unit = {
-              genTree(rhs, lhs.tpe)
-              lhs.tpe match {
-                case ClassType(BoxedStringClass, _, _) if ctx.hasJSInterop =>
-                  fb += wa.AnyConvertExtern
-                case _ => ()
-              }
+              val expectedRhsType =
+                if (isPrimArray) lhs.tpe
+                else AnyType // required for unsound assignments, see notably #5471
+              genTree(rhs, expectedRhsType)
             }
 
             /* We could avoid the arrayStore checks if the array type is exact
@@ -896,7 +833,6 @@ private class FunctionEmitter private (
               genRhs()
               markPosition(tree)
               fb += wa.Call(genFunctionID.arraySetFor(arrayTypeRef))
-              genForwardThrow()
             }
 
           case NothingType =>
@@ -991,17 +927,15 @@ private class FunctionEmitter private (
             cls
           case AnyType | AnyNotNullType | ArrayType(_, _, _) =>
             ObjectClass
-
           case tpe @ (_:ClosureType | _:RecordType) =>
             throw new AssertionError(s"Invalid receiver type $tpe")
         }
         val receiverClassInfo = ctx.getClassInfo(receiverClassName)
 
         /* Hijacked classes do not receive tables at all, and `Apply`s on array
-         * types and WIT resource types are considered to be statically resolved
-         * by the `Analyzer`. Therefore, if the receiver's static type is a prim
-         * type, hijacked class, array type, or WIT resource type, we must use
-         * static dispatch instead.
+         * types are considered to be statically resolved by the `Analyzer`.
+         * Therefore, if the receiver's static type is a prim type, hijacked
+         * class or array type, we must use static dispatch instead.
          * We can also use static dispatch for exact class types.
          *
          * This never happens when we use the optimizer, since it already turns
@@ -1049,15 +983,13 @@ private class FunctionEmitter private (
     markPosition(tree)
     fb += wa.LocalGet(receiverLocalForDispatch)
     fb += wa.RefCast(watpe.RefType(genTypeID.ObjectStruct)) // see above: cannot be a hijacked class
-    fb += wa.StructGet(genTypeID.ObjectStruct, genFieldID.objStruct.vtable)
+    fb += ctx.getVTableInstr(genTypeID.ObjectStruct)
     fb += wa.I32Const(proxyId)
     // `searchReflectiveProxy`: [typeData, i32] -> [(ref func)]
     fb += wa.Call(genFunctionID.searchReflectiveProxy)
-    genForwardThrow()
 
     fb += wa.RefCast(watpe.RefType(watpe.HeapType(funcTypeID)))
     fb += wa.CallRef(funcTypeID)
-    genForwardThrow()
 
     tree.tpe
   }
@@ -1076,7 +1008,7 @@ private class FunctionEmitter private (
    *  we must use a statically resolved call instead.
    */
   private def genApplyWithDispatch(tree: Apply,
-      receiverClassInfo: WasmContext.ClassInfo): Type = {
+      receiverClassInfo: ClassInfo): Type = {
 
     val Apply(flags, receiver, MethodIdent(methodName), args) = tree
 
@@ -1115,7 +1047,6 @@ private class FunctionEmitter private (
     def genHijackedClassCall(hijackedClass: ClassName): Unit = {
       val funcID = genFunctionID.forMethod(MemberNamespace.Public, hijackedClass, methodName)
       fb += wa.Call(funcID)
-      genForwardThrow()
     }
 
     if (!receiverClassInfo.hasInstances) {
@@ -1203,7 +1134,7 @@ private class FunctionEmitter private (
             fb += wa.LocalSet(receiverLocal)
             val argsLocals: List[wanme.LocalID] = {
               for ((arg, typeRef) <- args.zip(methodName.paramTypeRefs)) yield {
-                val tpe = ctx.inferTypeFromTypeRef(typeRef)
+                val tpe = inferTypeFromTypeRef(typeRef)
                 genTree(arg, tpe)
                 val localID = addSyntheticLocal(transformParamType(tpe))
                 fb += wa.LocalSet(localID)
@@ -1240,34 +1171,32 @@ private class FunctionEmitter private (
         if (methodName == toStringMethodName) {
           // By spec, toString() is special
           assert(argsLocals.isEmpty)
-          if (!ctx.hasJSInterop)
-            fb += wa.Call(genFunctionID.hijackedValueToString)
+          if (ctx.hasJSInterop)
+            fb += wa.Call(genFunctionID.jsValueToStringCall)
           else
-            fb += wa.Call(genFunctionID.jsValueToString)
+            fb += wa.Call(genFunctionID.hijackedValueToString)
         } else if (receiverClassName == JLNumberClass) {
           // the value must be a `number`, hence we can unbox to `double`
-          genUnbox(DoubleType)
+          genUnbox(fb, DoubleType)
           pushArgs(argsLocals)
           genHijackedClassCall(BoxedDoubleClass)
         } else if (receiverClassName == CharSequenceClass) {
           // the value must be a `string`
-          if (ctx.hasJSInterop)
-            fb += wa.ExternConvertAny
-          else
-            fb += wa.RefCast(watpe.RefType(genTypeID.wasmString))
+          SWasmGen.genStringCast(fb)
           pushArgs(argsLocals)
           genHijackedClassCall(BoxedStringClass)
         } else if (methodName == compareToMethodName) {
           /* The only method of jl.Comparable. Here the value can be a boolean,
-           * a number or a string. We use `jsValueType` to dispatch to Wasm-side
-           * implementations because they have to perform casts on their arguments.
+           * a number or a string. We have to dispatch among those.
            */
           assert(argsLocals.size == 1)
 
-          val receiverLocal = addSyntheticLocal(watpe.RefType.any)
-          fb += wa.LocalTee(receiverLocal)
-
           if (ctx.hasJSInterop) {
+            // We use a single JS call to `jsValueType`
+
+            val receiverLocal = addSyntheticLocal(watpe.RefType.any)
+            fb += wa.LocalTee(receiverLocal)
+
             val jsValueTypeLocal = addSyntheticLocal(watpe.Int32)
             fb += wa.Call(genFunctionID.jsValueType)
             fb += wa.LocalTee(jsValueTypeLocal)
@@ -1287,39 +1216,24 @@ private class FunctionEmitter private (
               // case JSValueTypeString =>
               List(JSValueTypeString) -> { () =>
                 fb += wa.LocalGet(receiverLocal)
-                fb += wa.ExternConvertAny
+                SWasmGen.genStringCast(fb)
                 pushArgs(argsLocals)
                 genHijackedClassCall(BoxedStringClass)
               }
             ) { () =>
               // case _ (JSValueTypeNumber) =>
               fb += wa.LocalGet(receiverLocal)
-              genUnbox(DoubleType)
+              genUnbox(fb, DoubleType)
               pushArgs(argsLocals)
               genHijackedClassCall(BoxedDoubleClass)
             }
           } else {
-            fb += wa.Call(genFunctionID.typeTest(BooleanRef))
-            fb.ifThenElse(watpe.Int32) {
-              fb += wa.LocalGet(receiverLocal)
-              genUnbox(BooleanType)
-              pushArgs(argsLocals)
-              genHijackedClassCall(BoxedBooleanClass)
-            } {
-              fb += wa.LocalGet(receiverLocal)
-              fb += wa.RefTest(watpe.RefType(genTypeID.wasmString))
-              fb.ifThenElse(watpe.Int32) {
-                fb += wa.LocalGet(receiverLocal)
-                fb += wa.RefCast(watpe.RefType(genTypeID.wasmString))
-                pushArgs(argsLocals)
-                genHijackedClassCall(BoxedStringClass)
-              } {
-                fb += wa.LocalGet(receiverLocal)
-                genUnbox(DoubleType)
-                pushArgs(argsLocals)
-                genHijackedClassCall(BoxedDoubleClass)
-              }
-            }
+            // Without JS interop, we only have to handle i31ref
+            fb += wa.RefCast(watpe.RefType.i31)
+            fb += wa.I31GetS
+            fb += wa.F64ConvertI32S
+            pushArgs(argsLocals)
+            genHijackedClassCall(BoxedDoubleClass)
           }
         } else {
           /* It must be a method of j.l.Object and it can be any value.
@@ -1331,7 +1245,7 @@ private class FunctionEmitter private (
            */
           pushArgs(argsLocals)
           methodName match {
-            case SpecialNames.hashCodeMethodName =>
+            case `hashCodeMethodName` =>
               fb += wa.Call(genFunctionID.identityHashCode)
             case `equalsMethodName` =>
               fb += wa.Call(genFunctionID.is)
@@ -1358,12 +1272,12 @@ private class FunctionEmitter private (
    *  `genTableDispatch` leaves the stack in an arbitrary state. It is up to the caller to insert an
    *  `unreachable` instruction when appropriate.
    */
-  def genTableDispatch(receiverClassInfo: WasmContext.ClassInfo,
+  def genTableDispatch(receiverClassInfo: ClassInfo,
       methodName: MethodName, receiverLocalForDispatch: wanme.LocalID): Unit = {
     // Generates an itable-based dispatch.
     def genITableDispatch(): Unit = {
       fb += wa.LocalGet(receiverLocalForDispatch)
-      fb += wa.StructGet(genTypeID.ObjectStruct, genFieldID.objStruct.vtable)
+      fb += ctx.getVTableInstr(genTypeID.ObjectStruct)
       fb += wa.StructGet(
         genTypeID.ObjectVTable,
         genFieldID.vtableStruct.itableSlot(receiverClassInfo.itableIdx)
@@ -1374,7 +1288,6 @@ private class FunctionEmitter private (
         genFieldID.forMethodTableEntry(methodName)
       )
       fb += wa.CallRef(ctx.tableFunctionType(methodName))
-      genForwardThrow()
     }
 
     // Generates a vtable-based dispatch.
@@ -1382,16 +1295,12 @@ private class FunctionEmitter private (
       val receiverClassName = receiverClassInfo.name
 
       fb += wa.LocalGet(receiverLocalForDispatch)
-      fb += wa.StructGet(
-        genTypeID.forClass(receiverClassName),
-        genFieldID.objStruct.vtable
-      )
+      fb += ctx.getVTableInstr(genTypeID.forClass(receiverClassName))
       fb += wa.StructGet(
         genTypeID.forVTable(receiverClassName),
         genFieldID.forMethodTableEntry(methodName)
       )
       fb += wa.CallRef(ctx.tableFunctionType(methodName))
-      genForwardThrow()
     }
 
     if (receiverClassInfo.isInterface)
@@ -1434,14 +1343,10 @@ private class FunctionEmitter private (
           case Some(primReceiverType) =>
             if (receiver.tpe == primReceiverType) {
               genTreeAuto(receiver)
-            } else if (!ctx.hasJSInterop &&
-                receiver.tpe == ClassType(BoxedStringClass, false, false) &&
-                primReceiverType == StringType) {
-              genTreeAuto(receiver)
             } else {
               genTreeToAny(receiver)
               genAsNonNullOrNPEFor(receiver)
-              genUnbox(primReceiverType)
+              genUnbox(fb, primReceiverType)
             }
         }
 
@@ -1450,7 +1355,6 @@ private class FunctionEmitter private (
         markPosition(tree)
         val funcID = genFunctionID.forMethod(namespace, targetClassName, methodName)
         fb += wa.Call(funcID)
-        genForwardThrow()
         if (tree.tpe == NothingType)
           fb += wa.Unreachable
         tree.tpe
@@ -1465,9 +1369,45 @@ private class FunctionEmitter private (
     val funcID = genFunctionID.forMethod(namespace, className, methodName)
     markPosition(tree)
     fb += wa.Call(funcID)
-    genForwardThrow()
     if (tree.tpe == NothingType)
       fb += wa.Unreachable
+    tree.tpe
+  }
+
+  private def genWitFunctionApply(tree: WitFunctionApply): Type = {
+    val WitFunctionApply(optReceiver, className, method, args) = tree
+    val functionID = genFunctionID.forMethod(
+      MemberNamespace.PublicStatic,
+      className,
+      method.name
+    )
+
+    optReceiver.foreach { receiver =>
+      genTree(receiver, IntType)
+    }
+    genArgs(args, method.name)
+    fb += wa.Call(functionID)
+    tree.tpe
+  }
+
+  private def genApplyWasmImport(tree: ApplyWasmImport): Type = {
+    val ApplyWasmImport(className, MethodIdent(methodName), args) = tree
+
+    val funcID = genFunctionID.forMethod(
+        MemberNamespace.PublicStatic, className, methodName)
+
+    for ((arg, paramTypeRef) <- args.zip(methodName.paramTypeRefs)) {
+      val paramType = inferTypeFromTypeRef(paramTypeRef)
+      genTree(arg, paramType)
+      WasmInteropGen.genScalaToWasm(fb, paramType)
+    }
+
+    markPosition(tree)
+    fb += wa.Call(funcID)
+
+    WasmInteropGen.genWasmToScala(fb, tree.tpe)
+
+    assert(tree.tpe != NothingType, s"Unexpected nothing result type at ${tree.pos} for\n$tree")
     tree.tpe
   }
 
@@ -1505,7 +1445,6 @@ private class FunctionEmitter private (
         fb += wa.LocalGet(funLocal)
         fb += wa.StructGet(typedClosureTypeID, genFieldID.typedClosure.fun)
         fb += wa.CallRef(funTypeID)
-        genForwardThrow()
 
         resultType
 
@@ -1516,7 +1455,7 @@ private class FunctionEmitter private (
 
   private def genArgs(args: List[Tree], methodName: MethodName): Unit = {
     for ((arg, paramTypeRef) <- args.zip(methodName.paramTypeRefs)) {
-      val paramType = ctx.inferTypeFromTypeRef(paramTypeRef)
+      val paramType = inferTypeFromTypeRef(paramTypeRef)
       genTree(arg, paramType)
     }
   }
@@ -1610,6 +1549,8 @@ private class FunctionEmitter private (
 
     markPosition(tree)
     genReadStorage(lookupLocal(LocalName.This))
+    if (useCustomDescriptors && ctx.getClassInfo(className).kind == ClassKind.ModuleClass)
+      fb += wa.RefCast(transformClassType(className, nullable = false, exact = true))
     fb += wa.GlobalSet(genGlobalID.forModuleInstance(className))
     VoidType
   }
@@ -1619,7 +1560,6 @@ private class FunctionEmitter private (
 
     markPosition(tree)
     fb += wa.Call(genFunctionID.loadModule(className))
-    genForwardThrow()
     tree.tpe
   }
 
@@ -1636,6 +1576,12 @@ private class FunctionEmitter private (
     if (lhs.tpe == NothingType) {
       genTreeAuto(lhs)
       return NothingType
+    }
+
+    if (op == UnaryOp.ToString) {
+      // genToString wants to control where to evaluate the tree, as well as the expected type
+      genToString(lhs)
+      return StringType
     }
 
     // scalastyle:on return
@@ -1695,7 +1641,7 @@ private class FunctionEmitter private (
         if (ctx.hasJSInterop)
           fb += wa.Call(genFunctionID.stringBuiltins.length)
         else
-          fb += wa.StructGet(genTypeID.wasmString, genFieldID.wasmString.length)
+          fb += wa.StructGet(genTypeID.StringStruct, genFieldID.wasmString.length)
 
       // Null check
       case CheckNotNull =>
@@ -1744,7 +1690,7 @@ private class FunctionEmitter private (
         }
 
         if (!needHijackedClassDispatch) {
-          fb += wa.StructGet(genTypeID.ObjectStruct, genFieldID.objStruct.vtable)
+          fb += ctx.getVTableInstr(genTypeID.ObjectStruct)
           fb += wa.Call(genFunctionID.getClassOf)
         } else {
           genAdapt(lhs.tpe, AnyNotNullType) // no-op when the optimizer is enabled
@@ -1755,14 +1701,14 @@ private class FunctionEmitter private (
         val lhsLocal = addSyntheticLocal(watpe.RefType(genTypeID.ObjectStruct))
         fb += wa.LocalTee(lhsLocal)
         fb += wa.LocalGet(lhsLocal)
-        fb += wa.StructGet(genTypeID.ObjectStruct, genFieldID.objStruct.vtable)
+        fb += ctx.getVTableInstr(genTypeID.ObjectStruct)
         fb += wa.StructGet(genTypeID.typeData, genFieldID.typeData.cloneFunction)
         // cloneFunction: (ref jl.Object) -> (ref jl.Object)
         fb += wa.CallRef(genTypeID.cloneFunctionType)
 
         // cast the (ref jl.Object) back down to the result type
         transformSingleType(lhs.tpe) match {
-          case watpe.RefType(_, watpe.HeapType.Type(genTypeID.ObjectStruct)) =>
+          case watpe.RefType(_, watpe.HeapType.Type(genTypeID.ObjectStruct, /* exact = */ false)) =>
             // no need to cast to (ref null? jl.Object)
           case wasmType: watpe.RefType =>
             fb += wa.RefCast(wasmType.toNonNullable)
@@ -1792,17 +1738,16 @@ private class FunctionEmitter private (
           val instanceLocal = addSyntheticLocal(jsExceptionType)
 
           fb += wa.LocalSet(lhsLocal)
-          fb += wa.Call(genFunctionID.newDefault(SpecialNames.JSExceptionClass))
+          fb += wa.Call(genFunctionID.newDefault(JSExceptionClass))
           fb += wa.LocalTee(instanceLocal)
           fb += wa.LocalGet(lhsLocal)
           fb += wa.Call(
             genFunctionID.forMethod(
               MemberNamespace.Constructor,
-              SpecialNames.JSExceptionClass,
-              SpecialNames.AnyArgConstructorName
+              JSExceptionClass,
+              AnyArgConstructorName
             )
           )
-          genForwardThrow()
           fb += wa.LocalGet(instanceLocal)
         }
 
@@ -1819,12 +1764,13 @@ private class FunctionEmitter private (
           // otherwise, unwrap the JavaScriptException by reading its field
           fb += wa.StructGet(
             genTypeID.JSExceptionStruct,
-            genFieldID.forClassInstanceField(SpecialNames.exceptionFieldName)
+            genFieldID.forClassInstanceField(exceptionFieldName)
           )
         }
 
       case Throw =>
-        genThrow()
+        fb += wa.ExternConvertAny
+        fb += wa.Throw(genTagID.exception)
 
       // Floating point bit manipulation
       case Float_toBits =>
@@ -1844,26 +1790,21 @@ private class FunctionEmitter private (
 
       case UnsignedIntToLong =>
         fb += wa.I64ExtendI32U
+
+      // Math operations
+      case Float_abs =>
+        fb += wa.F32Abs
+      case Double_abs =>
+        fb += wa.F64Abs
+      case Double_floor =>
+        fb += wa.F64Floor
+      case Double_ceil =>
+        fb += wa.F64Ceil
+      case Double_sqrt =>
+        fb += wa.F64Sqrt
     }
 
     tree.tpe
-  }
-
-  /** Generates code that throws the exception on top of the stack (an anyref).
-   *
-   *  After this codegen, the code is in a stack-polymorphic context.
-   */
-  private def genThrow(): Unit = {
-    if (ctx.coreSpec.wasmFeatures.exceptionHandling) {
-      if (ctx.hasJSInterop)
-        fb += wa.ExternConvertAny
-      fb += wa.Throw(genTagID.exception)
-    } else {
-      fb += wa.GlobalSet(genGlobalID.thrownException)
-      fb += wa.I32Const(1)
-      fb += wa.GlobalSet(genGlobalID.isThrowing)
-      fb += wa.Br(currentExceptionHandler.nn.get)
-    }
   }
 
   private def genBinaryOp(tree: BinaryOp): Type = {
@@ -1906,9 +1847,6 @@ private class FunctionEmitter private (
     (op: @switch) match {
       case === | !== =>
         genEq(tree)
-
-      case String_+ =>
-        genStringConcat(tree)
 
       case Int_/ | Int_% | Int_unsigned_/ | Int_unsigned_% =>
         val isSignedDiv = op == Int_/
@@ -1958,7 +1896,6 @@ private class FunctionEmitter private (
             fb += wa.Call(genFunctionID.wasmString.charCodeAt)
         } else {
           fb += wa.Call(genFunctionID.checkedStringCharAt)
-          genForwardThrow()
         }
         CharType
 
@@ -1981,20 +1918,12 @@ private class FunctionEmitter private (
           genTree(rhs, AnyType)
           markPosition(tree)
           fb += wa.Call(genFunctionID.cast)
-          genForwardThrow()
           AnyType
         } else {
           genTree(lhs, VoidType)
           genTreeAuto(rhs)
           rhs.tpe
         }
-      case Class_newArray =>
-        genTreeAuto(lhs)
-        genTreeAuto(rhs)
-        markPosition(tree)
-        fb += wa.Call(genFunctionID.newArray)
-        genForwardThrow()
-        tree.tpe
 
       case _ =>
         genTreeAuto(lhs)
@@ -2018,23 +1947,20 @@ private class FunctionEmitter private (
 
     /* Can we use `ref.eq` for the given type?
      *
-     * This is the case if the Wasm encoding of the given type a subtype of
-     * `eqref`, i.e., `(ref null eq)`.
+     * This is the case if both of the following apply:
      *
-     * This requires that it be a ref type of the form `(ref null? heapType)`
-     * and that the `heapType` be a sub-heap-type of `eq`.
+     * - the Wasm encoding of the given type a subtype of `eqref`, and
+     * - `ref.eq` has the correct semantics for the given type.
      *
-     * Note that all the `HeapType.Type(_)`s returned by `transformSingleType`
-     * point to struct types, which are sub-heap-types of `eq`. (In general
-     * this is not true, since they could also point to `func` heap types,
-     * which are not sub-heap-types of `eq`.)
-     *
-     * Therefore, in practice, the only heap types we can observe and that are
-     * *not* sub-heap-types of `eq` are `any` and `extern`.
+     * The latter is not true for strings and numbers. They need value-based
+     * tests. It does not matter when we have JS interop, because these never
+     * translate to subtypes of `eqref`, but it matters for Wasm-only.
      */
-    def canUseRefEq(tpe: Type): Boolean = transformSingleType(tpe) match {
-      case watpe.RefType(_, heapType) =>
-        heapType != watpe.HeapType.Any && heapType != watpe.HeapType.Extern
+    def canUseRefEq(tpe: Type): Boolean = tpe match {
+      case ClassType(cls, _, exact) =>
+        exact || !ctx.getClassInfo(cls).isAncestorOfHijackedClass
+      case _: ArrayType =>
+        true
       case _ =>
         false
     }
@@ -2065,13 +1991,6 @@ private class FunctionEmitter private (
       fb += wa.RefIsNull
       maybeGenInvert()
       BooleanType
-    } else if (isStringType(lhsType) && isStringType(rhsType)) {
-      genTreeAuto(lhs)
-      genTreeAuto(rhs)
-      markPosition(tree)
-      genStringEquals()
-      maybeGenInvert()
-      BooleanType
     } else if (canUseRefEq(lhsType) && canUseRefEq(rhsType)) {
       /* When both types translate to Wasm types that are subtypes of `eqref`,
        * we can use `ref.eq`. Note that for all possible `eqref`s (in all of
@@ -2082,6 +2001,13 @@ private class FunctionEmitter private (
       genTree(rhs, rhsType)
       markPosition(tree)
       fb += wa.RefEq
+      maybeGenInvert()
+      BooleanType
+    } else if (isStringType(lhsType) && isStringType(rhsType)) {
+      genTreeAuto(lhs)
+      genTreeAuto(rhs)
+      markPosition(tree)
+      genStringEquals()
       maybeGenInvert()
       BooleanType
     } else {
@@ -2098,12 +2024,16 @@ private class FunctionEmitter private (
   private def getElementaryBinaryOpInstr(op: BinaryOp.Code): wa.Instr = {
     import BinaryOp._
 
-    def fmodFunctionID(methodName: MethodName): wanme.FunctionID = {
-      genFunctionID.forMethod(
-          MemberNamespace.PublicStatic, SpecialNames.WasmRuntimeClass, methodName)
-    }
+    def fmodFunctionID(methodName: MethodName): wanme.FunctionID =
+      genFunctionID.forMethod(MemberNamespace.PublicStatic, WasmRuntimeClass, methodName)
 
     (op: @switch) match {
+      case String_+ =>
+        if (ctx.hasJSInterop)
+          wa.Call(genFunctionID.stringBuiltins.concat)
+        else
+          wa.Call(genFunctionID.wasmString.stringConcat)
+
       case Boolean_== => wa.I32Eq
       case Boolean_!= => wa.I32Ne
       case Boolean_|  => wa.I32Or
@@ -2143,13 +2073,13 @@ private class FunctionEmitter private (
       case Float_- => wa.F32Sub
       case Float_* => wa.F32Mul
       case Float_/ => wa.F32Div
-      case Float_% => wa.Call(fmodFunctionID(SpecialNames.fmodfMethodName))
+      case Float_% => wa.Call(fmodFunctionID(fmodfMethodName))
 
       case Double_+ => wa.F64Add
       case Double_- => wa.F64Sub
       case Double_* => wa.F64Mul
       case Double_/ => wa.F64Div
-      case Double_% => wa.Call(fmodFunctionID(SpecialNames.fmoddMethodName))
+      case Double_% => wa.Call(fmodFunctionID(fmoddMethodName))
 
       case Double_== => wa.F64Eq
       case Double_!= => wa.F64Ne
@@ -2169,36 +2099,23 @@ private class FunctionEmitter private (
       case Long_unsigned_<= => wa.I64LeU
       case Long_unsigned_>  => wa.I64GtU
       case Long_unsigned_>= => wa.I64GeU
+
+      case Float_min  => wa.F32Min
+      case Float_max  => wa.F32Max
+      case Double_min => wa.F64Min
+      case Double_max => wa.F64Max
     }
   }
 
-  private def genStringConcat(tree: BinaryOp): Type = {
-    val BinaryOp(op, lhs, rhs) = tree
-    assert(op == BinaryOp.String_+)
-
-    lhs match {
-      case StringLiteral("") =>
-        // Common case where we don't actually need a concatenation
-        genToStringForConcat(rhs)
-
-      case _ =>
-        genToStringForConcat(lhs)
-        genToStringForConcat(rhs)
-        markPosition(tree)
-        if (ctx.hasJSInterop)
-          fb += wa.Call(genFunctionID.stringBuiltins.concat)
-        else
-          fb += wa.Call(genFunctionID.wasmString.stringConcat)
-    }
-
-    StringType
+  private def genStringEquals(): Unit = {
+    if (ctx.hasJSInterop)
+      fb += wa.Call(genFunctionID.stringBuiltins.equals)
+    else
+      fb += wa.Call(genFunctionID.wasmString.stringEquals)
   }
 
-  private def genToStringForConcat(tree: Tree): Unit = {
-    val stringType =
-      if (ctx.hasJSInterop) watpe.RefType.extern
-      else watpe.RefType(genTypeID.wasmString)
-
+  /** Codegen for `UnaryOp.ToString`. */
+  private def genToString(tree: Tree): Unit = {
     def genWithDispatch(needHijackedClassDispatch: Boolean): Unit = {
       // TODO Better codegen when non-nullable
 
@@ -2232,7 +2149,7 @@ private class FunctionEmitter private (
          * end $done
          */
 
-        fb.block(stringType) { labelDone =>
+        fb.block(ctx.stringType) { labelDone =>
           fb.block() { labelIsNull =>
             genTreeAuto(tree)
             markPosition(tree)
@@ -2261,7 +2178,7 @@ private class FunctionEmitter private (
          * end $done
          */
 
-        fb.block(stringType) { labelDone =>
+        fb.block(ctx.stringType) { labelDone =>
           // First try the case where the value is one of our objects
           fb.block(watpe.RefType.anyref) { labelNotOurObject =>
             // Load receiver
@@ -2277,12 +2194,12 @@ private class FunctionEmitter private (
             fb += wa.LocalTee(receiverLocalForDispatch)
             genTableDispatch(objectClassInfo, toStringMethodName, receiverLocalForDispatch)
             fb += wa.BrOnNonNull(labelDone)
-            fb += wa.RefNull(watpe.HeapType.Any)
+            fb += wa.RefNull(watpe.HeapType.None)
           } // end block labelNotOurObject
 
           // Now we have a value that is not one of our objects; the anyref is still on the stack
           if (ctx.hasJSInterop)
-            fb += wa.Call(genFunctionID.jsValueToStringForConcat)
+            fb += wa.Call(genFunctionID.jsValueToString)
           else
             fb += wa.Call(genFunctionID.hijackedValueToString)
         } // end block labelDone
@@ -2299,50 +2216,50 @@ private class FunctionEmitter private (
           case StringType =>
             () // no-op
           case BooleanType =>
-            if (!ctx.hasJSInterop) {
+            if (ctx.hasJSInterop) {
+              fb += wa.Call(genFunctionID.booleanToString)
+            } else {
               fb += wa.I32Eqz
-              fb.ifThenElse(stringType) {
+              fb.ifThenElse(ctx.stringType) {
                 fb ++= ctx.stringPool.getConstantStringInstr("false")
               } {
                 fb ++= ctx.stringPool.getConstantStringInstr("true")
               }
-            } else {
-              fb += wa.Call(genFunctionID.booleanToString)
             }
           case CharType =>
-            if (!ctx.hasJSInterop) {
-              fb += wa.ArrayNewFixed(genTypeID.i16Array, 1)
-              fb += wa.I32Const(1)
-              fb += wa.RefNull(watpe.HeapType(genTypeID.wasmString))
-              fb += wa.StructNew(genTypeID.wasmString)
-            } else {
+            if (ctx.hasJSInterop) {
               fb += wa.Call(genFunctionID.stringBuiltins.fromCharCode)
+            } else {
+              val c = addSyntheticLocal(watpe.Int32)
+              fb += wa.LocalSet(c)
+              genStructNewWithVTable(fb, genTypeID.StringStruct) {
+                fb += wa.GlobalGet(genGlobalID.forVTable(BoxedStringClass))
+              } {
+                // for all strings of size 1, the hash code is the char value
+                fb += wa.LocalGet(c) // idHashCode
+                fb += wa.LocalGet(c)
+                fb += wa.ArrayNewFixed(genTypeID.i16Array, 1)
+                fb += wa.I32Const(1) // length
+                fb += wa.RefNull(Types.HeapType.None)
+              }
             }
           case ByteType | ShortType | IntType =>
-            if (!ctx.hasJSInterop) {
-              fb += wa.Call(genFunctionID.itoa)
-            } else {
-              fb += wa.Call(genFunctionID.intToString)
-            }
+            fb += wa.Call(genFunctionID.intToString)
           case LongType =>
-            if (!ctx.hasJSInterop) {
-              fb += wa.Call(genFunctionID.ltoa)
-            } else {
-              fb += wa.Call(genFunctionID.longToString)
-            }
+            fb += wa.Call(genFunctionID.longToString)
           case FloatType =>
             fb += wa.F64PromoteF32
             if (!ctx.hasJSInterop) {
-              fb += wa.Call(genFunctionID.forMethod(MemberNamespace.PublicStatic,
-                  SpecialNames.RyuDoubleClass, SpecialNames.doubleToStringMethodName))
+              fb += wa.Call(genFunctionID.forMethod(
+                  MemberNamespace.PublicStatic, RyuDoubleClass, doubleToStringMethodName))
               fb += wa.RefAsNonNull
             } else {
               fb += wa.Call(genFunctionID.doubleToString)
             }
           case DoubleType =>
             if (!ctx.hasJSInterop) {
-              fb += wa.Call(genFunctionID.forMethod(MemberNamespace.PublicStatic,
-                  SpecialNames.RyuDoubleClass, SpecialNames.doubleToStringMethodName))
+              fb += wa.Call(genFunctionID.forMethod(
+                  MemberNamespace.PublicStatic, RyuDoubleClass, doubleToStringMethodName))
               fb += wa.RefAsNonNull
             } else {
               fb += wa.Call(genFunctionID.doubleToString)
@@ -2363,7 +2280,7 @@ private class FunctionEmitter private (
       case ClassType(BoxedStringClass, nullable, _) =>
         // Common case for which we want to avoid the hijacked class dispatch
         if (nullable) {
-          fb.block(stringType) { notNullLabel =>
+          fb.block(ctx.stringType) { notNullLabel =>
             genTreeAuto(tree)
             markPosition(tree)
             fb += wa.BrOnNonNull(notNullLabel)
@@ -2386,7 +2303,7 @@ private class FunctionEmitter private (
 
       case tpe @ (_:ClosureType | _:RecordType) =>
         throw new AssertionError(
-            s"Invalid type ${tree.tpe} for String_+ at ${tree.pos}: $tree")
+            s"Invalid type $tpe for String_+ at ${tree.pos}: $tree")
     }
   }
 
@@ -2487,7 +2404,8 @@ private class FunctionEmitter private (
     genNewScalaClass(ArithmeticExceptionClass, ctorName) {
       fb ++= ctx.stringPool.getConstantStringInstr("/ by zero")
     }
-    genThrow()
+    fb += wa.ExternConvertAny
+    fb += wa.Throw(genTagID.exception)
   }
 
   private def genIsInstanceOf(tree: IsInstanceOf): Type = {
@@ -2501,18 +2419,13 @@ private class FunctionEmitter private (
       case UndefType =>
         fb += wa.Call(genFunctionID.isUndef)
       case StringType =>
-        if (!ctx.hasJSInterop) {
-          fb += wa.RefTest(watpe.RefType(genTypeID.wasmString))
-        } else {
-          fb += wa.ExternConvertAny
-          fb += wa.Call(genFunctionID.stringBuiltins.test)
-        }
+        SWasmGen.genStringTest(fb)
       case CharType =>
-        val structTypeID = genTypeID.forClass(SpecialNames.CharBoxClass)
-        fb += wa.RefTest(watpe.RefType(structTypeID))
+        fb += wa.RefTest(watpe.RefType(genTypeID.CharStruct))
       case LongType =>
-        val structTypeID = genTypeID.forClass(SpecialNames.LongBoxClass)
-        fb += wa.RefTest(watpe.RefType(structTypeID))
+        fb += wa.RefTest(watpe.RefType(genTypeID.LongStruct))
+      case BooleanType if !ctx.hasJSInterop =>
+        fb += wa.RefTest(watpe.RefType(genTypeID.BooleanStruct))
       case VoidType | NothingType | NullType =>
         throw new AssertionError(s"Illegal isInstanceOf[$testType]")
       case testType: PrimTypeWithRef =>
@@ -2538,7 +2451,10 @@ private class FunctionEmitter private (
           fb += wa.I32Const(1)
         } {
           fb += wa.LocalGet(tempLocal)
-          fb += wa.Call(genFunctionID.typeTest(DoubleRef))
+          if (ctx.hasJSInterop)
+            fb += wa.Call(genFunctionID.typeTest(DoubleRef))
+          else
+            fb += wa.RefTest(watpe.RefType.i31)
         }
 
       case ClassType(testClassName, false, false) =>
@@ -2585,7 +2501,7 @@ private class FunctionEmitter private (
 
                 // Load refArrayValue.vtable
                 fb += wa.LocalGet(refArrayValueLocal)
-                fb += wa.StructGet(refArrayStructTypeID, genFieldID.objStruct.vtable)
+                fb += ctx.getVTableInstr(refArrayStructTypeID)
 
                 // Call isAssignableFrom and return its result
                 fb += wa.Call(genFunctionID.isAssignableFrom)
@@ -2632,17 +2548,14 @@ private class FunctionEmitter private (
           case ArrayTypeRef(ClassRef(ObjectClass) | _:PrimRef, 1) =>
             // For primitive arrays and exactly Array[Object], we have a dedicated function
             fb += wa.Call(genFunctionID.asInstance(targetTpe))
-            genForwardThrow()
           case _ =>
             // For other array types, we must use the generic function
             genLoadArrayTypeData(fb, arrayTypeRef)
             fb += wa.Call(genFunctionID.asSpecificRefArray)
-            genForwardThrow()
         }
 
       case _ =>
         fb += wa.Call(genFunctionID.asInstance(targetTpe))
-        genForwardThrow()
     }
 
     targetTpe
@@ -2695,7 +2608,7 @@ private class FunctionEmitter private (
           targetTpe match {
             case targetTpe: PrimType =>
               // TODO Opt: We could do something better for things like double.asInstanceOf[int]
-              genUnbox(targetTpe)
+              genUnbox(fb, targetTpe)
 
             case _ =>
               targetWasmType match {
@@ -2713,69 +2626,6 @@ private class FunctionEmitter private (
               }
           }
       }
-    }
-  }
-
-  /** Unbox the `anyref` on the stack to the target `PrimType`.
-   *
-   *  `targetTpe` must not be `NothingType`, `NullType` nor `VoidType`.
-   *
-   *  The type left on the stack is non-nullable.
-   */
-  private def genUnbox(targetTpe: PrimType): Unit = {
-    def unboxDerivedClass(): Unit = {
-      val boxClass =
-        if (targetTpe == CharType) SpecialNames.CharBoxClass
-        else SpecialNames.LongBoxClass
-      val fieldName = FieldName(boxClass, SpecialNames.valueFieldSimpleName)
-      val resultType = transformPrimType(targetTpe)
-
-      fb.block(Sig(List(watpe.RefType.anyref), List(resultType))) { doneLabel =>
-        fb.block(Sig(List(watpe.RefType.anyref), Nil)) { isNullLabel =>
-          fb += wa.BrOnNull(isNullLabel)
-          val structTypeID = genTypeID.forClass(boxClass)
-          fb += wa.RefCast(watpe.RefType(structTypeID))
-          fb += wa.StructGet(
-            structTypeID,
-            genFieldID.forClassInstanceField(fieldName)
-          )
-          fb += wa.Br(doneLabel)
-        }
-        fb += genZeroOf(targetTpe)
-      }
-    }
-    targetTpe match {
-      case UndefType =>
-        fb += wa.Drop
-        fb += wa.GlobalGet(genGlobalID.undef)
-
-      case StringType =>
-        if (!ctx.hasJSInterop) {
-          fb += wa.RefCast(watpe.RefType.nullable(genTypeID.wasmString))
-          val sig = watpe.FunctionType(List(watpe.RefType.nullable(genTypeID.wasmString)),
-              List(watpe.RefType(genTypeID.wasmString)))
-          fb.block(sig) { nonNullLabel =>
-            fb += wa.BrOnNonNull(nonNullLabel)
-            fb += wa.GlobalGet(genGlobalID.emptyStringArray)
-          }
-        } else {
-          fb += wa.ExternConvertAny
-          val sig = watpe.FunctionType(List(watpe.RefType.externref), List(watpe.RefType.extern))
-          fb.block(sig) { nonNullLabel =>
-            fb += wa.BrOnNonNull(nonNullLabel)
-            fb += ctx.stringPool.getEmptyStringInstr()
-          }
-        }
-
-      case CharType | LongType =>
-        // Extract the `value` field (the only field) out of the box class.
-        unboxDerivedClass()
-
-      case NothingType | NullType | VoidType =>
-        throw new IllegalArgumentException(s"Illegal type in genUnbox: $targetTpe")
-
-      case targetTpe: PrimTypeWithRef =>
-        fb += wa.Call(genFunctionID.unbox(targetTpe.primRef))
     }
   }
 
@@ -2906,32 +2756,20 @@ private class FunctionEmitter private (
   }
 
   private def genTryCatch(tree: TryCatch, expectedType: Type): Type = {
-    if (coreSpec.wasmFeatures.exceptionHandling)
-      genTryCatchWithEH(tree, expectedType)
-    else
-      genTryCatchWithoutEH(tree, expectedType)
-  }
-
-  private def genTryCatchWithEH(tree: TryCatch, expectedType: Type): Type = {
     val TryCatch(block, LocalIdent(errVarName), errVarOrigName, handler) = tree
 
     val resultType = transformResultType(expectedType)
 
     markPosition(tree)
-
-    val exceptionType =
-      if (ctx.hasJSInterop) watpe.RefType.externref
-      else watpe.RefType.anyref
-
     fb.block(resultType) { doneLabel =>
-      fb.block(exceptionType) { catchLabel =>
+      fb.block(watpe.RefType.externref) { catchLabel =>
         /* We used to have `resultType` as result of the try_table, with the
          * `wa.BR(doneLabel)` outside of the try_table. Unfortunately it seems
          * V8 cannot handle try_table with a result type that is `(ref ...)`.
          * The current encoding with `externref` as result type (to match the
          * enclosing block) and the `br` *inside* the `try_table` works.
          */
-        fb.tryTable(exceptionType)(
+        fb.tryTable(watpe.RefType.externref)(
           List(wa.CatchClause.Catch(genTagID.exception, catchLabel))
         ) {
           withNPEScope(resultType) {
@@ -2942,52 +2780,8 @@ private class FunctionEmitter private (
         }
       } // end block $catch
       withNewLocal(errVarName, errVarOrigName, watpe.RefType.anyref) { exceptionLocal =>
-        if (ctx.hasJSInterop)
-          fb += wa.AnyConvertExtern
+        fb += wa.AnyConvertExtern
         fb += wa.LocalSet(exceptionLocal)
-        genTree(handler, expectedType)
-      }
-    } // end block $done
-
-    if (expectedType == NothingType)
-      fb += wa.Unreachable
-
-    expectedType
-  }
-
-  private def genTryCatchWithoutEH(tree: TryCatch, expectedType: Type): Type = {
-    val TryCatch(block, LocalIdent(errVarName), errVarOrigName, handler) = tree
-
-    val resultType = transformResultType(expectedType)
-
-    markPosition(tree)
-
-    fb.block(resultType) { doneLabel =>
-      fb.block() { catchLabel =>
-        val savedExceptionHandler = currentExceptionHandler
-        currentExceptionHandler = Some(catchLabel)
-
-        withNPEScope(resultType) {
-          genTree(block, expectedType)
-        }
-        markPosition(tree)
-        fb += wa.Br(doneLabel)
-
-        currentExceptionHandler = savedExceptionHandler
-      } // end block $catch
-
-      withNewLocal(errVarName, errVarOrigName, watpe.RefType.anyref) { exceptionLocal =>
-        // errVar := thrownException
-        fb += wa.GlobalGet(genGlobalID.thrownException)
-        fb += wa.LocalSet(exceptionLocal)
-
-        // thrownException := null (for GC); isThrowing := false
-        fb += wa.RefNull(watpe.HeapType.None)
-        fb += wa.GlobalSet(genGlobalID.thrownException)
-        fb += wa.I32Const(0)
-        fb += wa.GlobalSet(genGlobalID.isThrowing)
-
-        // handler code
         genTree(handler, expectedType)
       }
     } // end block $done
@@ -3062,7 +2856,8 @@ private class FunctionEmitter private (
      * if the given class is an ancestor of hijacked classes (which in practice
      * is only the case for j.l.Object).
      */
-    val instanceLocal = addSyntheticLocal(watpe.RefType(genTypeID.forClass(cls)))
+    val instanceLocal = addSyntheticLocal(
+        watpe.RefType(watpe.HeapType(genTypeID.forClass(cls), exact = useCustomDescriptors)))
 
     markPosition(pos)
     fb += wa.Call(genFunctionID.newDefault(cls))
@@ -3070,25 +2865,7 @@ private class FunctionEmitter private (
     genCtorArgs
     markPosition(pos)
     fb += wa.Call(genFunctionID.forMethod(MemberNamespace.Constructor, cls, ctor))
-    genForwardThrow()
     fb += wa.LocalGet(instanceLocal)
-  }
-
-  /** Codegen to box a primitive `char`/`long` into a `CharacterBox`/`LongBox`. */
-  private def genBox(primType: watpe.SimpleType, boxClassName: ClassName): Unit = {
-    val primLocal = addSyntheticLocal(primType)
-
-    /* We use a direct `StructNew` instead of the logical call to `newDefault`
-     * plus constructor call. We can do this because we know that this is
-     * what the constructor would do anyway (so we're basically inlining it).
-     */
-
-    fb += wa.LocalSet(primLocal)
-    fb += wa.GlobalGet(genGlobalID.forVTable(boxClassName))
-    if (!ctx.hasJSInterop)
-      fb += wa.I32Const(0) // idHashCode
-    fb += wa.LocalGet(primLocal)
-    fb += wa.StructNew(genTypeID.forClass(boxClassName))
   }
 
   private def genJSNew(tree: JSNew): Type = {
@@ -3184,7 +2961,6 @@ private class FunctionEmitter private (
       case None =>
         // This is a non-native JS module
         fb += wa.Call(genFunctionID.loadModule(className))
-        genForwardThrow()
         AnyType
     }
   }
@@ -3353,39 +3129,39 @@ private class FunctionEmitter private (
 
     markPosition(tree)
 
-    genLoadArrayTypeData(fb, arrayTypeRef) // vtable
-    if (!ctx.hasJSInterop)
-      fb += wa.I32Const(0) // idHashCode
+    genStructNewWithVTable(fb, genTypeID.forArrayClass(arrayTypeRef)) {
+      genLoadArrayTypeData(fb, arrayTypeRef) // vtable
+    } {
+      if (!ctx.hasJSInterop)
+        fb += wa.I32Const(0) // idHashCode
 
-    // Create the underlying array
-    genTree(length, IntType)
-    markPosition(tree)
+      // Create the underlying array
+      genTree(length, IntType)
+      markPosition(tree)
 
-    if (semantics.negativeArraySizes != CheckedBehavior.Unchecked) {
-      length match {
-        case IntLiteral(lengthValue) if lengthValue >= 0 =>
-          () // always good
-        case _ =>
-          // if length < 0
-          val lengthLocal = addSyntheticLocal(watpe.Int32)
-          fb += wa.LocalTee(lengthLocal)
-          fb += wa.I32Const(0)
-          fb += wa.I32LtS
-          fb.ifThen() {
-            // then throw NegativeArraySizeException
+      if (semantics.negativeArraySizes != CheckedBehavior.Unchecked) {
+        length match {
+          case IntLiteral(lengthValue) if lengthValue >= 0 =>
+            () // always good
+          case _ =>
+            // if length < 0
+            val lengthLocal = addSyntheticLocal(watpe.Int32)
+            fb += wa.LocalTee(lengthLocal)
+            fb += wa.I32Const(0)
+            fb += wa.I32LtS
+            fb.ifThen() {
+              // then throw NegativeArraySizeException
+              fb += wa.LocalGet(lengthLocal)
+              fb += wa.Call(genFunctionID.throwNegativeArraySizeException)
+              fb += wa.Unreachable
+            }
             fb += wa.LocalGet(lengthLocal)
-            fb += wa.Call(genFunctionID.throwNegativeArraySizeException)
-            genForwardThrowAlways()
-          }
-          fb += wa.LocalGet(lengthLocal)
+        }
       }
+
+      val underlyingArrayType = genTypeID.underlyingOf(arrayTypeRef)
+      fb += wa.ArrayNewDefault(underlyingArrayType)
     }
-
-    val underlyingArrayType = genTypeID.underlyingOf(arrayTypeRef)
-    fb += wa.ArrayNewDefault(underlyingArrayType)
-
-    // Create the array object
-    fb += wa.StructNew(genTypeID.forArrayClass(arrayTypeRef))
 
     tree.tpe
   }
@@ -3425,7 +3201,6 @@ private class FunctionEmitter private (
           genTree(index, IntType)
           markPosition(tree)
           fb += wa.Call(genFunctionID.arrayGetFor(arrayTypeRef))
-          genForwardThrow()
         }
 
         /* If it is a reference array type whose element type does not translate
@@ -3585,8 +3360,6 @@ private class FunctionEmitter private (
     val Closure(flags, captureParams, params, restParam, resultType, body, captureValues) = tree
 
     implicit val pos = tree.pos
-
-    assert(ctx.hasJSInterop, s"Unexpected JS Closure at $pos")
 
     val dataStructTypeID = ctx.getClosureDataStructType(captureParams.map(_.ptpe))
 
@@ -3879,7 +3652,6 @@ private class FunctionEmitter private (
         genTreeToAny(obj)
         markPosition(tree)
         fb += wa.Call(genFunctionID.anyGetClassName)
-        genForwardThrow()
         StringType
 
       case value @ WasmTransients.WasmUnaryOp(_, lhs) =>
@@ -3909,12 +3681,10 @@ private class FunctionEmitter private (
           genAsNonNullOrNPEFor(string)
         genTree(index, IntType)
         markPosition(tree)
-        if (semantics.stringIndexOutOfBounds == CheckedBehavior.Unchecked) {
+        if (semantics.stringIndexOutOfBounds == CheckedBehavior.Unchecked)
           fb += wa.Call(genFunctionID.stringBuiltins.codePointAt)
-        } else {
+        else
           fb += wa.Call(genFunctionID.checkedStringCodePointAt)
-          genForwardThrow()
-        }
         value.tpe
 
       case value @ WasmTransients.WasmSubstring(string, start, optEnd) =>
@@ -3935,29 +3705,12 @@ private class FunctionEmitter private (
             fb += wa.Call(genFunctionID.checkedSubstringStart)
           else
             fb += wa.Call(genFunctionID.checkedSubstringStartEnd)
-          genForwardThrow()
         }
         value.tpe
 
       case other =>
         throw new AssertionError(s"Unknown transient: $other")
     }
-  }
-
-  private def genWitFunctionApply(tree: WitFunctionApply): Type = {
-    val WitFunctionApply(optReceiver, className, method, args) = tree
-    val functionID = genFunctionID.forMethod(
-      MemberNamespace.PublicStatic,
-      className,
-      method.name
-    )
-
-    optReceiver.foreach { receiver =>
-      genTree(receiver, IntType)
-    }
-    genArgs(args, method.name)
-    fb += wa.Call(functionID)
-    tree.tpe
   }
 
   private def genSystemArrayCopy(tree: Transient,
@@ -3978,12 +3731,10 @@ private class FunctionEmitter private (
               destArrayTypeRef) =>
         // Generate a specialized arrayCopyT call
         fb += wa.Call(genFunctionID.specializedArrayCopy(srcArrayTypeRef))
-        genForwardThrow()
 
       case _ =>
         // Generate a generic arrayCopy call
         fb += wa.Call(genFunctionID.genericArrayCopy)
-        genForwardThrow()
     }
 
     VoidType
@@ -4027,13 +3778,6 @@ private class FunctionEmitter private (
       genActualCast(boundaryResultType, resultType)
 
     resultType
-  }
-
-  private def genStringEquals(): Unit = {
-    if (ctx.hasJSInterop)
-      fb += wa.Call(genFunctionID.stringBuiltins.equals)
-    else
-      fb += wa.Call(genFunctionID.wasmString.stringEquals)
   }
 
   /** Generates code with a custom JS helper with direct access to the builder. */
@@ -4470,29 +4214,16 @@ private class FunctionEmitter private (
       val resultType = transformResultType(expectedType)
       val resultLocals = resultType.map(tpe => addSyntheticLocal(tpe.toDefaultableType))
 
-      /* When compiling with EH support, we leave the exnref on the stack
-       * during the finally block (that uses fewer opcodes). When we implement
-       * exceptions ourselves, we store the state of the two tracking globals
-       * in local temporaries instead.
-       */
-      val thrownExceptionAndIsThrowingLocals =
-        if (coreSpec.wasmFeatures.exceptionHandling) None
-        else Some((addSyntheticLocal(watpe.RefType.anyref), addSyntheticLocal(watpe.Int32)))
-
-      val catchBlockType =
-        if (coreSpec.wasmFeatures.exceptionHandling) wa.BlockType.ValueType(watpe.RefType.exnref)
-        else wa.BlockType.ValueType()
-
       markPosition(tree)
 
       fb.block() { doneLabel =>
-        fb.block(catchBlockType) { catchLabel =>
+        fb.block(watpe.RefType.exnref) { catchLabel =>
           /* Remember the position in the instruction stream, in case we need
            * to come back and insert the wa.BLOCK for the cross handling.
            */
           val instrsBlockBeginIndex = fb.markCurrentInstructionIndex()
 
-          def genTryTableBody(): Unit = {
+          fb.tryTable()(List(wa.CatchClause.CatchAllRef(catchLabel))) {
             // try block
             enterTryFinally(entry) {
               withNPEScope(resultType) {
@@ -4505,19 +4236,6 @@ private class FunctionEmitter private (
             // store the result in locals during the finally block
             for (resultLocal <- resultLocals.reverse)
               fb += wa.LocalSet(resultLocal)
-          }
-
-          if (coreSpec.wasmFeatures.exceptionHandling) {
-            fb.tryTable()(List(wa.CatchClause.CatchAllRef(catchLabel))) {
-              genTryTableBody()
-            }
-          } else {
-            val savedExceptionHandler = currentExceptionHandler
-            currentExceptionHandler = Some(catchLabel)
-
-            genTryTableBody()
-
-            currentExceptionHandler = savedExceptionHandler
           }
 
           /* If this try..finally was crossed by a `Return`, we need to amend
@@ -4552,58 +4270,25 @@ private class FunctionEmitter private (
           }
 
           // on success, push a `null_ref exn` on the stack
-          if (coreSpec.wasmFeatures.exceptionHandling)
-            fb += wa.RefNull(watpe.HeapType.Exn)
+          fb += wa.RefNull(watpe.HeapType.Exn)
         } // end block $catch
-
-        for ((thrownExceptionLocal, isThrowingLocal) <- thrownExceptionAndIsThrowingLocals) {
-          // Save the throwing state for a possible rethrow after the finally block
-          fb += wa.GlobalGet(genGlobalID.thrownException)
-          fb += wa.LocalSet(thrownExceptionLocal)
-          fb += wa.GlobalGet(genGlobalID.isThrowing)
-          fb += wa.LocalSet(isThrowingLocal)
-
-          // Reset the throwing state during the finally block
-          fb += wa.RefNull(watpe.HeapType.None)
-          fb += wa.GlobalSet(genGlobalID.thrownException)
-          fb += wa.I32Const(0)
-          fb += wa.GlobalSet(genGlobalID.isThrowing)
-        }
 
         // finally block (during which we leave the `(ref null exn)` on the stack)
         genTree(finalizer, VoidType)
 
         markPosition(tree)
 
-        for ((thrownExceptionLocal, isThrowingLocal) <- thrownExceptionAndIsThrowingLocals) {
-          // If we were throwing, rethrow now
-          fb += wa.LocalGet(isThrowingLocal)
-          fb.ifThen() {
-            fb += wa.LocalGet(thrownExceptionLocal)
-            fb += wa.GlobalSet(genGlobalID.thrownException)
-            fb += wa.I32Const(1)
-            fb += wa.GlobalSet(genGlobalID.isThrowing)
-            fb += wa.Br(currentExceptionHandler.nn.get)
-          }
-
-          // Otherwise, leave the exception globals unset and continue
-        }
-
         if (!entry.wasCrossed) {
-          if (thrownExceptionAndIsThrowingLocals.isEmpty) {
-            // If the `exnref` is non-null, rethrow it
-            fb += wa.BrOnNull(doneLabel)
-            fb += wa.ThrowRef
-          }
+          // If the `exnref` is non-null, rethrow it
+          fb += wa.BrOnNull(doneLabel)
+          fb += wa.ThrowRef
         } else {
-          if (thrownExceptionAndIsThrowingLocals.isEmpty) {
-            /* If the `exnref` is non-null, rethrow it.
-             * Otherwise, stay within the `$done` block.
-             */
-            fb.block(Sig(List(watpe.RefType.exnref), Nil)) { exnrefIsNullLabel =>
-              fb += wa.BrOnNull(exnrefIsNullLabel)
-              fb += wa.ThrowRef
-            }
+          /* If the `exnref` is non-null, rethrow it.
+           * Otherwise, stay within the `$done` block.
+           */
+          fb.block(Sig(List(watpe.RefType.exnref), Nil)) { exnrefIsNullLabel =>
+            fb += wa.BrOnNull(exnrefIsNullLabel)
+            fb += wa.ThrowRef
           }
 
           /* Otherwise, use a br_table to dispatch to the right destination

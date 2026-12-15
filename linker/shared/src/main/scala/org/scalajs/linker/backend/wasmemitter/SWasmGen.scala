@@ -12,18 +12,26 @@
 
 package org.scalajs.linker.backend.wasmemitter
 
+import org.scalajs.ir.Names.ClassName
+import org.scalajs.ir.OriginalName.NoOriginalName
 import org.scalajs.ir.Types._
 import org.scalajs.ir.WellKnownNames._
 
 import org.scalajs.linker.backend.webassembly._
+import org.scalajs.linker.backend.webassembly.Identitities._
 import org.scalajs.linker.backend.webassembly.Instructions._
 
 import VarGen._
-import org.scalajs.linker.backend.webassembly.Types.HeapType
-import org.scalajs.linker.backend.webassembly.Identitities.LocalID
+import org.scalajs.linker.backend.webassembly.{Types => watpe}
+import org.scalajs.linker.backend.webassembly.Types.{FunctionType => Sig}
 
 /** Scala.js-specific Wasm generators that are used across the board. */
 object SWasmGen {
+
+  def hasNonDefaultZero(tpe: Type): Boolean = tpe match {
+    case StringType | UndefType => true
+    case _                      => false
+  }
 
   def genZeroOf(tpe: Type)(implicit ctx: WasmContext): Instr = {
     tpe match {
@@ -36,11 +44,8 @@ object SWasmGen {
       case StringType => ctx.stringPool.getEmptyStringInstr()
       case UndefType  => GlobalGet(genGlobalID.undef)
 
-      case ClassType(BoxedStringClass, true, _) =>
-        if (!ctx.hasJSInterop)
-          RefNull(HeapType(genTypeID.wasmString))
-        else
-          RefNull(Types.HeapType.NoExtern)
+      case ClassType(BoxedStringClass, true, _) if ctx.hasJSInterop =>
+        RefNull(Types.HeapType.NoExtern)
 
       case AnyType | ClassType(_, true, _) | ArrayType(_, true, _) |
           ClosureType(_, _, true) | NullType =>
@@ -50,17 +55,6 @@ object SWasmGen {
           ClosureType(_, _, false) | AnyNotNullType | _:RecordType =>
         throw new AssertionError(s"Unexpected type for field: ${tpe.show()}")
     }
-  }
-
-  def genZeroOf(tpe: Types.Type): Instr = tpe match {
-    case Types.Int32                   => I32Const(0)
-    case Types.Int64                   => I64Const(0L)
-    case Types.Float32                 => F32Const(0.0f)
-    case Types.Float64                 => F64Const(0.0)
-    case Types.RefType(true, heapType) => RefNull(heapType)
-
-    case Types.RefType(false, _) =>
-      throw new AssertionError(s"Illegal Wasm type for genZeroOf: $tpe")
   }
 
   def genLoadTypeData(fb: FunctionBuilder, typeRef: TypeRef): Unit = typeRef match {
@@ -105,61 +99,124 @@ object SWasmGen {
   def genArrayValueFromUnderlying(fb: FunctionBuilder, arrayTypeRef: ArrayTypeRef)(
       genUnderlying: => Unit)(
       implicit ctx: WasmContext): Unit = {
-    genLoadArrayTypeData(fb, arrayTypeRef) // vtable
-    if (!ctx.hasJSInterop)
-      fb += I32Const(0) // idHashCode
-    genUnderlying
-    fb += StructNew(genTypeID.forArrayClass(arrayTypeRef))
-  }
-
-  /** Generates code that forwards an exception from a function call that always throws.
-   *
-   *  After this codegen, the stack is in a stack-polymorphic context.
-   *
-   *  This method assumes that there is no enclosing exception handler in the
-   *  current function.
-   */
-  def genForwardThrowAlwaysAsReturn(fb: FunctionBuilder, fakeResult: List[Instr])(
-      implicit ctx: WasmContext): Unit = {
-    if (ctx.coreSpec.wasmFeatures.exceptionHandling) {
-      fb += Unreachable
-    } else {
-      fb ++= fakeResult
-      fb += Return
+    genStructNewWithVTable(fb, genTypeID.forArrayClass(arrayTypeRef)) {
+      genLoadArrayTypeData(fb, arrayTypeRef) // vtable
+    } {
+      if (!ctx.hasJSInterop)
+        fb += I32Const(0) // idHashCode
+      genUnderlying
     }
   }
 
-  /** Generates code that possibly forwards an exception from the previous function call.
-   *
-   *  The stack is not altered by this codegen.
-   *
-   *  This method assumes that there is no enclosing exception handler in the
-   *  current function.
-   */
-  def genForwardThrowAsReturn(fb: FunctionBuilder, fakeResult: List[Instr])(
+  def genStructNewWithVTable(fb: FunctionBuilder, structTypeID: TypeID)(
+      genVTable: => Unit)(genLoadFields: => Unit)(
       implicit ctx: WasmContext): Unit = {
-    if (!ctx.coreSpec.wasmFeatures.exceptionHandling) {
-      fb += GlobalGet(genGlobalID.isThrowing)
-      fb.ifThen() {
-        fb ++= fakeResult
-        fb += Return
+    if (!ctx.useCustomDescriptors) {
+      genVTable
+      genLoadFields
+      fb += StructNew(structTypeID)
+    } else {
+      genLoadFields
+      genVTable
+      fb += StructNewDesc(structTypeID)
+    }
+  }
+
+  def genStringTest(fb: FunctionBuilder)(implicit ctx: WasmContext): Unit = {
+    if (ctx.hasJSInterop) {
+      fb += ExternConvertAny
+      fb += Call(genFunctionID.stringBuiltins.test)
+    } else {
+      fb += RefTest(Types.RefType(genTypeID.StringStruct))
+    }
+  }
+
+  def genStringCast(fb: FunctionBuilder, nullable: Boolean = false)(
+      implicit ctx: WasmContext): Unit = {
+
+    if (ctx.hasJSInterop)
+      fb += ExternConvertAny
+    else
+      fb += RefCast(Types.RefType(nullable, genTypeID.StringStruct))
+  }
+
+  /** Unbox the `anyref` on the stack to the target `PrimType`.
+   *
+   *  `targetTpe` must not be `NothingType`, `NullType` nor `VoidType`.
+   *
+   *  The type left on the stack is non-nullable.
+   */
+  def genUnbox(fb: FunctionBuilder, targetTpe: PrimType)(implicit ctx: WasmContext): Unit = {
+    targetTpe match {
+      case UndefType =>
+        fb += Drop
+        fb += GlobalGet(genGlobalID.undef)
+
+      case StringType =>
+        genStringCast(fb, nullable = true)
+        val sig = watpe.FunctionType(List(ctx.stringType.toNullable), List(ctx.stringType))
+        fb.block(sig) { nonNullLabel =>
+          fb += BrOnNonNull(nonNullLabel)
+          fb += ctx.stringPool.getEmptyStringInstr()
+        }
+
+      case CharType | LongType =>
+        // Extract the `value` field (the only field) out of the box class.
+
+        val structTypeID = genTypeID.forClass(PrimTypeToBoxedClass(targetTpe))
+        val resultType = TypeTransformer.transformPrimType(targetTpe)
+
+        fb.block(Sig(List(watpe.RefType.anyref), List(resultType))) { doneLabel =>
+          fb.block(Sig(List(watpe.RefType.anyref), Nil)) { isNullLabel =>
+            fb += BrOnNull(isNullLabel)
+            fb += RefCast(watpe.RefType(structTypeID))
+            fb += StructGet(structTypeID, genFieldID.boxValue)
+            fb += Br(doneLabel)
+          }
+          fb += genZeroOf(targetTpe)
+        }
+
+      case BooleanType if !ctx.hasJSInterop =>
+        /* There are exactly 3 possible inputs: bTrue, bFalse, and null.
+         * The result of the unboxing is true iff the input eq bTrue.
+         * Without JS interop, all values are actually eqref, so we can cast
+         * and use ref.eq.
+         */
+        fb += RefCast(watpe.RefType.eqref)
+        fb += GlobalGet(genGlobalID.bTrue)
+        fb += RefEq
+
+      case NothingType | NullType | VoidType =>
+        throw new IllegalArgumentException(s"Illegal type in genUnbox: $targetTpe")
+
+      case targetTpe: PrimTypeWithRef =>
+        fb += Call(genFunctionID.unbox(targetTpe.primRef))
+    }
+  }
+
+  /** Codegen to box a primitive `char`/`long` into a `CharacterBox`/`LongBox`. */
+  def genBoxCharOrLong(fb: FunctionBuilder, primType: watpe.SimpleType, boxClassName: ClassName)(
+      implicit ctx: WasmContext): Unit = {
+    /* We use a direct `StructNew` instead of the logical call to `newDefault`
+     * plus constructor call. We can do this because we know that this is
+     * what the constructor would do anyway (so we're basically inlining it).
+     */
+
+    if (ctx.useCustomDescriptors && ctx.hasJSInterop) {
+      // No need to store the value on the stack; it's the first thing we need on the stack.
+      fb += GlobalGet(genGlobalID.forVTable(boxClassName))
+      fb += StructNewDesc(genTypeID.forClass(boxClassName))
+    } else {
+      // Otherwise, either we need the vtable or the idHashCode (or both) before the value.
+      val primLocal = fb.addLocal(NoOriginalName, primType)
+      fb += LocalSet(primLocal)
+      genStructNewWithVTable(fb, genTypeID.forClass(boxClassName)) {
+        fb += GlobalGet(genGlobalID.forVTable(boxClassName))
+      } {
+        if (!ctx.hasJSInterop)
+          fb += I32Const(0) // idHashCode
+        fb += LocalGet(primLocal)
       }
     }
   }
-
-  def genWasmStringFromCharCode(fb: FunctionBuilder): Unit = {
-    fb += ArrayNewFixed(genTypeID.i16Array, 1)
-    fb += I32Const(1)
-    fb += RefNull(HeapType(genTypeID.wasmString))
-    fb += StructNew(genTypeID.wasmString)
-  }
-
-  def genWasmStringFromArray(fb: FunctionBuilder, array: LocalID): Unit = {
-    fb += LocalGet(array)
-    fb += LocalGet(array)
-    fb += ArrayLen
-    fb += RefNull(HeapType(genTypeID.wasmString))
-    fb += StructNew(genTypeID.wasmString)
-  }
-
 }

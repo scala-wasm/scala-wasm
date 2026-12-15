@@ -43,7 +43,7 @@ class IncompatibleConfigTest {
     // Unsupported ModuleKind
     val supportedModuleKinds = Set[ModuleKind](
         ModuleKind.ESModule,
-        ModuleKind.MinimalWasmModule,
+        ModuleKind.WasmModule,
         ModuleKind.WasmComponent)
     for (moduleKind <- ModuleKind.All if !supportedModuleKinds.contains(moduleKind)) {
       test(s"The WebAssembly backend does not support the module kind $moduleKind.",
@@ -51,7 +51,7 @@ class IncompatibleConfigTest {
     }
 
     // Unsupported ES version
-    test("The WebAssembly backend requires ECMAScript 2022 or later.",
+    test("The WebAssembly backend requires ECMAScript 2022 or later for ESModule.",
         wasmC.withESFeatures(_.withESVersion(ESVersion.ES2021)))
   }
 }

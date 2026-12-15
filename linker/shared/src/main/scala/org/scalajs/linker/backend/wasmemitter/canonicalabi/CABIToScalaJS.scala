@@ -310,7 +310,6 @@ object CABIToScalaJS {
     assert(maybeLength.isEmpty)
     val arrayTypeRef = ArrayTypeRef.of(wit.toTypeRef(ctx.dealiasWit(elemType)))
     val arrayUnderlyingID = genTypeID.underlyingOf(arrayTypeRef)
-    val arrayStructTypeID = genTypeID.forArrayClass(arrayTypeRef)
     val elemSize = WitTypeOps.elemSize(elemType)
 
     val base = fb.addLocal(NoOriginalName, watpe.Int32)
@@ -358,10 +357,9 @@ object CABIToScalaJS {
       }
     }
 
-    SWasmGen.genLoadArrayTypeData(fb, arrayTypeRef)
-    fb += wa.I32Const(0) // idHashCode
-    fb += wa.LocalGet(array)
-    fb += wa.StructNew(genTypeID.forArrayClass(arrayTypeRef))
+    SWasmGen.genArrayValueFromUnderlying(fb, arrayTypeRef) {
+      fb += wa.LocalGet(array)
+    }
   }
 
   private def genLoadVariantMemory(
@@ -502,12 +500,17 @@ object CABIToScalaJS {
     fb += wa.LocalGet(instanceLocal)
   }
 
-  private def genBox(fb: FunctionBuilder, primType: PrimTypeWithRef): Unit = {
+  private def genBox(fb: FunctionBuilder, primType: PrimTypeWithRef)(
+      implicit ctx: WasmContext): Unit = {
     primType match {
       case NothingType | NullType =>
         throw new AssertionError(s"Unexpected boxing from $primType")
       case ByteType | ShortType =>
         fb += wa.RefI31
+      case CharType =>
+        SWasmGen.genBoxCharOrLong(fb, watpe.Int32, BoxedCharacterClass)
+      case LongType =>
+        SWasmGen.genBoxCharOrLong(fb, watpe.Int64, BoxedLongClass)
       case VoidType =>
       case p        =>
         fb += wa.Call(genFunctionID.box(p.primRef))

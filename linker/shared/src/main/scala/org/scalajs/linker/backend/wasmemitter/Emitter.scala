@@ -15,7 +15,7 @@ package org.scalajs.linker.backend.wasmemitter
 import scala.concurrent.{ExecutionContext, Future}
 
 import org.scalajs.ir.Names._
-import org.scalajs.ir.Trees.ClosureFlags
+import org.scalajs.ir.Trees.{ClosureFlags, WitExportDef, WitFunctionName}
 import org.scalajs.ir.Types._
 import org.scalajs.ir.OriginalName
 import org.scalajs.ir.Position
@@ -45,14 +45,15 @@ import org.scalajs.logging.Logger
 import SpecialNames._
 import VarGen._
 import org.scalajs.linker.backend.javascript.ByteArrayWriter
-import _root_.org.scalajs.ir.Trees.{WitExportDef, WitFunctionName}
 
 final class Emitter(config: Emitter.Config) {
   import Emitter._
 
   private val coreSpec = config.coreSpec
 
-  private val loaderContent = LoaderContent.makeBytesContent(coreSpec)
+  private val loaderContent =
+    if (coreSpec.moduleKind != ModuleKind.ESModule) None
+    else Some(LoaderContent.makeBytesContent(coreSpec))
 
   private val classEmitter = new ClassEmitter(coreSpec)
 
@@ -61,28 +62,33 @@ final class Emitter(config: Emitter.Config) {
 
   val injectedIRFiles: Seq[IRFile] = PrivateLibHolder.files
 
-  def emit(module: ModuleSet.Module, globalInfo: LinkedGlobalInfo, logger: Logger): Result = {
-    val (wasmModule, jsFileContentInfo) = emitWasmModule(module, globalInfo)
+  def emit(moduleSet: ModuleSet, logger: Logger): Result = {
+    moduleSet.modules match {
+      case Nil =>
+        new Result(None, Map.empty)
 
-    val loaderContent0 =
-      if (coreSpec.moduleKind == ModuleKind.ESModule) loaderContent
-      else LoaderContent.noJSInteropBytesContent
+      case onlyModule :: Nil =>
+        val (wasmModule, jsFileContentInfo) = emitWasmModule(onlyModule, moduleSet.globalInfo)
+        val jsFileContent =
+          if (coreSpec.moduleKind != ModuleKind.ESModule) None
+          else Some(buildJSFileContent(onlyModule, jsFileContentInfo))
 
-    val jsFileContent = buildJSFileContent(module, jsFileContentInfo)
+        new Result(loaderContent, Map(onlyModule.id -> new Result.Module(wasmModule, jsFileContent)))
 
-    new Result(wasmModule, loaderContent0, jsFileContent)
+      case modules =>
+        throw new UnsupportedOperationException(
+            "The WebAssembly backend does not support multiple modules. Found: " +
+            modules.map(_.id.id).mkString(", "))
+    }
   }
 
   private def emitWasmModule(module: ModuleSet.Module,
       globalInfo: LinkedGlobalInfo): (wamod.Module, JSFileContentInfo) = {
-    // Inject the derived linked classes
-    val allClasses =
-      DerivedClasses.deriveClasses(module.classDefs, coreSpec) ::: module.classDefs
 
     /* Sort by ancestor count so that superclasses always appear before
      * subclasses, then tie-break by name for stability.
      */
-    val sortedClasses = allClasses.sortWith { (a, b) =>
+    val sortedClasses = module.classDefs.sortWith { (a, b) =>
       val cmp = Integer.compare(a.ancestors.size, b.ancestors.size)
       if (cmp != 0) cmp < 0
       else a.className.compareTo(b.className) < 0
@@ -90,15 +96,35 @@ final class Emitter(config: Emitter.Config) {
 
     val topLevelExports = module.topLevelExports
     val moduleInitializers = module.initializers.toList
+
+    val preprocessResult = Preprocessor.preprocess(coreSpec, sortedClasses, topLevelExports)
+
     val coreLib = new CoreWasmLib(coreSpec, globalInfo)
 
-    implicit val ctx: WasmContext =
-      Preprocessor.preprocess(coreSpec, coreLib, sortedClasses, topLevelExports)
+    // Build the main rec type.
+    val mainRecTypeContext = new WasmMainRecTypeContext(coreSpec, coreLib, preprocessResult)
+
+    coreLib.genCoreTypesInRecType(mainRecTypeContext.mainRecType)
+    sortedClasses.foreach(classEmitter.genClassType(_)(mainRecTypeContext))
+    classEmitter.genArrayClassTypes()(mainRecTypeContext)
+
+    // Build everything else.
+    implicit val ctx: WasmContext = new WasmContext(
+      coreSpec,
+      coreLib,
+      preprocessResult,
+      mainRecTypeContext.generatedTableFunctionTypes,
+      mainRecTypeContext.generatedTypedClosureTypes
+    )
+
+    coreLib.genPreMainRecTypeDefinitions()
+
+    ctx.moduleBuilder.addRecTypeBuilder(mainRecTypeContext.mainRecType)
 
     coreLib.genPreClasses()
     sortedClasses.foreach(classEmitter.genClassDef(_))
     topLevelExports.foreach(classEmitter.genTopLevelExport(_))
-    classEmitter.genArrayClasses()
+    classEmitter.genArrayClassDefs()
     coreLib.genPostClasses()
 
     /* In the Component Model, `_start` runs before other components are
@@ -149,38 +175,6 @@ final class Emitter(config: Emitter.Config) {
     (wasmModule, jsFileContentInfo)
   }
 
-  private def genModuleInitializers(
-      fb: FunctionBuilder,
-      moduleInitializers: List[ModuleInitializer.Initializer])(
-      afterCall: => Unit)(
-      implicit ctx: WasmContext): Unit = {
-    import org.scalajs.ir.Trees.MemberNamespace
-
-    moduleInitializers.foreach { init =>
-      def genCallStatic(className: ClassName, methodName: MethodName): Unit = {
-        val funcID = genFunctionID.forMethod(MemberNamespace.PublicStatic, className, methodName)
-        fb += wa.Call(funcID)
-        afterCall
-      }
-
-      ModuleInitializerImpl.fromInitializer(init) match {
-        case ModuleInitializerImpl.MainMethodWithArgs(className, encodedMainMethodName, args) =>
-          val stringArrayTypeRef = ArrayTypeRef(ClassRef(BoxedStringClass), 1)
-          SWasmGen.genArrayValue(fb, stringArrayTypeRef, args.size) {
-            for (arg <- args) {
-              fb ++= ctx.stringPool.getConstantStringInstr(arg)
-              if (ctx.hasJSInterop)
-                fb += wa.AnyConvertExtern
-            }
-          }
-          genCallStatic(className, encodedMainMethodName)
-
-        case ModuleInitializerImpl.VoidMainMethod(className, encodedMainMethodName) =>
-          genCallStatic(className, encodedMainMethodName)
-      }
-    }
-  }
-
   private def genStartFunction(
       sortedClasses: List[LinkedClass],
       moduleInitializers: List[ModuleInitializer.Initializer],
@@ -193,22 +187,13 @@ final class Emitter(config: Emitter.Config) {
     val fb =
       new FunctionBuilder(ctx.moduleBuilder, genFunctionID.start, OriginalName("start"), pos)
 
-    val topLevelHandlerLabel: Option[wanme.LabelID] = if (coreSpec.wasmFeatures.exceptionHandling) {
-      None
-    } else {
-      val label = Some(fb.genLabel())
-      fb += wa.Block(wa.BlockType.ValueType(), label)
-      label
-    }
+    // Configure the JS prototypes
 
-    def genForwardThrow(): Unit = {
-      for (handlerLabel <- topLevelHandlerLabel) {
-        fb += wa.GlobalGet(genGlobalID.isThrowing)
-        fb += wa.BrIf(handlerLabel)
-      }
-    }
+    if (ctx.useCustomDescriptors && ctx.hasJSInterop)
+      genConfigureJSPrototypes(fb, sortedClasses)
 
-    // Initialize the JS private field symbols
+    // Emit the static initializers
+
     for (clazz <- sortedClasses if clazz.hasStaticInitializer) {
       val funcID = genFunctionID.forMethod(
         MemberNamespace.StaticConstructor,
@@ -225,10 +210,8 @@ final class Emitter(config: Emitter.Config) {
       tle.tree match {
         case TopLevelJSClassExportDef(_, exportName) =>
           fb += wa.Call(genFunctionID.loadJSClass(tle.owningClass))
-          genForwardThrow()
         case TopLevelModuleExportDef(_, exportName) =>
           fb += wa.Call(genFunctionID.loadModule(tle.owningClass))
-          genForwardThrow()
         case TopLevelMethodExportDef(_, methodDef) =>
           genTopLevelExportedFun(fb, tle.exportName, methodDef)
         case TopLevelFieldExportDef(_, _, fieldIdent) =>
@@ -238,26 +221,18 @@ final class Emitter(config: Emitter.Config) {
            * opposed to the default `undefined` value of the JS `let`).
            */
           fb += wa.GlobalGet(genGlobalID.forStaticField(fieldIdent.name))
-        case _: WitExportDef =>
+        case _:WitExportDef | _:TopLevelWasmMethodExportDef =>
+          ()
       }
 
-      if (!tle.tree.isWitExport) {
-        // Call the export setter
+      // Call the export setter
+      if (!tle.tree.isWasmExport && !tle.tree.isWitExport)
         fb += wa.Call(genFunctionID.forTopLevelExportSetter(tle.exportName))
-      }
     }
 
     // Emit the module initializers
 
-    genModuleInitializers(fb, moduleInitializers)(genForwardThrow())
-
-    // Top-level exception handler
-
-    if (topLevelHandlerLabel.isDefined) {
-      fb += wa.Return
-      fb += wa.End
-      fb += wa.Unreachable
-    }
+    genModuleInitializers(fb, moduleInitializers)
 
     // Finish the start function
 
@@ -308,7 +283,7 @@ final class Emitter(config: Emitter.Config) {
         fb.setResultType(watpe.Int32)
     }
 
-    genModuleInitializers(fb, moduleInitializers)(())
+    genModuleInitializers(fb, moduleInitializers)
 
     componentExport.resultType match {
       case WasmComponentModuleInitializerExport.ResultType.Unit =>
@@ -324,6 +299,141 @@ final class Emitter(config: Emitter.Config) {
         wamod.ExportDesc.Func(functionID)
       )
     )
+  }
+
+  private def genModuleInitializers(fb: FunctionBuilder,
+      moduleInitializers: List[ModuleInitializer.Initializer])(
+      implicit ctx: WasmContext): Unit = {
+    import org.scalajs.ir.Trees.MemberNamespace
+    implicit val pos: Position = Position.NoPosition
+
+    moduleInitializers.foreach { init =>
+      def genCallStatic(className: ClassName, methodName: MethodName): Unit = {
+        val funcID = genFunctionID.forMethod(MemberNamespace.PublicStatic, className, methodName)
+        fb += wa.Call(funcID)
+      }
+
+      ModuleInitializerImpl.fromInitializer(init) match {
+        case ModuleInitializerImpl.MainMethodWithArgs(className, encodedMainMethodName, args) =>
+          val stringArrayTypeRef = ArrayTypeRef(ClassRef(BoxedStringClass), 1)
+          SWasmGen.genArrayValue(fb, stringArrayTypeRef, args.size) {
+            for (arg <- args) {
+              fb ++= ctx.stringPool.getConstantStringInstr(arg)
+              if (ctx.hasJSInterop)
+                fb += wa.AnyConvertExtern
+            }
+          }
+          genCallStatic(className, encodedMainMethodName)
+
+        case ModuleInitializerImpl.VoidMainMethod(className, encodedMainMethodName) =>
+          genCallStatic(className, encodedMainMethodName)
+      }
+    }
+  }
+
+  private def genConfigureJSPrototypes(fb: FunctionBuilder, sortedClasses: List[LinkedClass])(
+      implicit ctx: WasmContext): Unit = {
+
+    import org.scalajs.ir.Trees._
+
+    /* TODO Most of this should be done with the configureAll builtin.
+     * Eventually, only methods with varargs should be handled via JS helpers.
+     */
+
+    for (clazz <- sortedClasses) {
+      val className = clazz.className
+      val classInfo = ctx.getClassInfo(className)
+
+      if (classInfo.jsPrototypeHolder.contains(className)) {
+        implicit val pos = clazz.pos
+
+        val helperBuilder = new CustomJSHelperBuilder()
+        val statsBuilder = List.newBuilder[js.Tree]
+
+        val objectRef = helperBuilder.genGlobalRef("Object")
+        val errorRef = helperBuilder.genGlobalRef("Error")
+
+        val protoRef = helperBuilder.addWasmInput("proto", watpe.RefType.extern) {
+          fb += wa.GlobalGet(genGlobalID.forJSPrototype(className))
+        }
+
+        // Set up the super prototype
+        for {
+          superClass <- clazz.superClass
+          superProtoHolder <- ctx.getClassInfo(superClass.name).jsPrototypeHolder
+        } {
+          val superProtoRef = if (className == ThrowableClass) {
+            js.DotSelect(errorRef, js.Ident("prototype"))
+          } else {
+            helperBuilder.addWasmInput("superProto", watpe.RefType.extern) {
+              fb += wa.GlobalGet(genGlobalID.forJSPrototype(superProtoHolder))
+            }
+          }
+          statsBuilder += js.Apply(
+            js.DotSelect(objectRef, js.Ident("setPrototypeOf")),
+            List(protoRef, superProtoRef)
+          )
+        }
+
+        // Set up the members
+        for (exportedMember <- clazz.exportedMembers) {
+          exportedMember match {
+            case JSMethodDef(_, nameTree, params, restParam, _) =>
+              val StringLiteral(name) = nameTree: @unchecked
+              val fRef = helperBuilder.addWasmInput("f", watpe.RefType.func) {
+                fb += ctx.refFuncWithDeclaration(genFunctionID.forExportedMethod(className, name))
+              }
+              val (argsParamDefs, restParamDef) = helperBuilder.genJSParamDefs(params, restParam)
+              val jsFunction = js.Function(ClosureFlags.function, argsParamDefs, restParamDef, {
+                js.Return(js.Apply(fRef,
+                    js.This() :: argsParamDefs.map(_.ref) ::: restParamDef.map(_.ref).toList))
+              })
+              statsBuilder += js.Assign(
+                js.BracketSelect(protoRef, js.StringLiteral(name)),
+                jsFunction
+              )
+
+            case JSPropertyDef(_, nameTree, getterBodyOpt, setterArgAndBodyOpt) =>
+              val StringLiteral(name) = nameTree: @unchecked
+
+              val optGetterFun = getterBodyOpt.map { _ =>
+                val fRef = helperBuilder.addWasmInput("f", watpe.RefType.func) {
+                  fb += ctx.refFuncWithDeclaration(
+                      genFunctionID.forExportedPropGetter(className, name))
+                }
+                js.Function(ClosureFlags.function, Nil, None, {
+                  js.Return(js.Apply(fRef, List(js.This())))
+                })
+              }
+
+              val optSetterFun = setterArgAndBodyOpt.map { case (param, _) =>
+                val fRef = helperBuilder.addWasmInput("f", watpe.RefType.func) {
+                  fb += ctx.refFuncWithDeclaration(
+                      genFunctionID.forExportedPropSetter(className, name))
+                }
+                val argParamDef = helperBuilder.genJSParamDef(param)
+                js.Function(ClosureFlags.function, List(argParamDef), None, {
+                  js.Return(js.Apply(fRef, List(js.This(), argParamDef.ref)))
+                })
+              }
+
+              val descriptor = js.ObjectConstr(
+                optGetterFun.map(js.Ident("get") -> _).toList :::
+                optSetterFun.map(js.Ident("set") -> _).toList :::
+                List(js.Ident("configurable") -> js.BooleanLiteral(true))
+              )
+
+              statsBuilder += js.Apply(
+                js.DotSelect(objectRef, js.Ident("defineProperty")),
+                List(protoRef, js.StringLiteral(name), descriptor)
+              )
+          }
+        }
+
+        val helperID = helperBuilder.build(VoidType)(js.Block(statsBuilder.result()))
+        fb += wa.Call(helperID)
+      }
+    }
   }
 
   private def genTopLevelExportedFun(fb: FunctionBuilder, exportName: String,
@@ -441,12 +551,9 @@ final class Emitter(config: Emitter.Config) {
     }
 
     // Exports
-    val jsTopLevelExports = module.topLevelExports.filterNot { t =>
-      t.tree.isWitExport
-    }
 
     val (exportDecls, exportSettersItems) = (for {
-      exportName <- jsTopLevelExports.map(_.exportName)
+      exportName <- module.topLevelExports.map(_.exportName)
     } yield {
       val ident = js.Ident(s"exported$exportName")
       val decl = js.Let(ident, mutable = true, None)
@@ -592,10 +699,13 @@ object Emitter {
   )
 
   final class Result(
-      val wasmModule: wamod.Module,
-      val loaderContent: Array[Byte],
-      val jsFileContent: Array[Byte]
+      val loaderContent: Option[Array[Byte]],
+      val body: Map[ModuleID, Result.Module]
   )
+
+  object Result {
+    final class Module(val wasmModule: wamod.Module, val jsFileContent: Option[Array[Byte]])
+  }
 
   /** Builds the symbol requirements of our back-end.
    *
@@ -607,7 +717,6 @@ object Emitter {
   private def symbolRequirements(coreSpec: CoreSpec): SymbolRequirement = {
     import coreSpec.semantics._
     import CheckedBehavior._
-    import SpecialNames._
 
     val factory = SymbolRequirement.factory("emitter")
     import factory._
@@ -619,6 +728,11 @@ object Emitter {
       behaviors.contains(Fatal)
 
     multiple(
+      cond(coreSpec.moduleKind == ModuleKind.WasmComponent &&
+        coreSpec.wasmFeatures.moduleInitializerExport.exists(
+            _.resultType == WasmComponentModuleInitializerExport.ResultType.ResultUnitUnit)) {
+        classData(juInternalWitResultClass)
+      },
       cond(asInstanceOfs != Unchecked) {
         instantiateClass(ClassCastExceptionClass, StringArgConstructorName)
       },
@@ -658,33 +772,14 @@ object Emitter {
             StringArgConstructorName)
       },
 
+      callMethod(ObjectClass, toStringMethodName),
+
       // TODO Ideally we should not require these, but rather adapt to their absence
       instantiateClass(ClassClass, NoArgConstructorName),
       instantiateClass(JSExceptionClass, AnyArgConstructorName),
       instantiateClass(IllegalArgumentExceptionClass, NoArgConstructorName),
-      /* In pure-Wasm mode, a failed reflective-proxy lookup throws an
-       * IllegalArgumentException with a message. See CoreWasmLib.
-       */
-      cond(
-        coreSpec.moduleKind == ModuleKind.MinimalWasmModule ||
-        coreSpec.moduleKind == ModuleKind.WasmComponent
-      ) {
-        instantiateClass(IllegalArgumentExceptionClass, StringArgConstructorName)
-      },
-
-      /* TODO: moduleInitializerExport might want to have more generic WIT
-       * type information and className in the future?
-       * reachability should follow that type
-       * instead of special-casing Result.
-       */
-      cond(
-        coreSpec.moduleKind == ModuleKind.WasmComponent &&
-        coreSpec.wasmFeatures.moduleInitializerExport.exists { exp =>
-          exp.resultType == WasmComponentModuleInitializerExport.ResultType.ResultUnitUnit
-        }
-      ) {
-        // so that we can lookup witTypeData for WIT result type.
-        classData(juInternalWitResultClass)
+      cond(coreSpec.moduleKind != ModuleKind.ESModule) {
+        instantiateClass(NoSuchMethodExceptionClass, StringArgConstructorName)
       },
 
       // See genIdentityHashCode in HelperFunctions

@@ -112,6 +112,10 @@ trait JSDefinitions {
       lazy val WitUnsigned_UShort = getTypeMember(ScalaJSWitUnsignedPackageModule, newTermName("UShort"))
       lazy val WitUnsigned_UInt = getTypeMember(ScalaJSWitUnsignedPackageModule, newTermName("UInt"))
       lazy val WitUnsigned_ULong = getTypeMember(ScalaJSWitUnsignedPackageModule, newTermName("ULong"))
+    lazy val ScalaJSWasmPackageModule = getPackageObject("scala.scalajs.wasm")
+      lazy val WasmPackage_native = getMemberMethod(ScalaJSWasmPackageModule, newTermName("native"))
+    lazy val WasmImportAnnotation = getRequiredClass("scala.scalajs.wasm.annotation.WasmImport")
+    lazy val WasmExportAnnotation = getRequiredClass("scala.scalajs.wasm.annotation.WasmExport")
 
     lazy val JSImportNamespaceObject = getRequiredModule("scala.scalajs.js.annotation.JSImport.Namespace")
 

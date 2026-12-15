@@ -72,16 +72,16 @@ class LinkerTest {
           output = outputDirectory)
     } yield {
       assertFalse(outputDirectory.content(staleFileName).isDefined)
-      assertTrue(outputDirectory.content(report.publicModules.head.jsFileName).isDefined)
+      assertTrue(outputDirectory.content(report.publicModules.head.moduleFileName).isDefined)
     }
   }
+
+  private class DummyException extends Exception
 
   /** This test exposes a problem where a linker in error state is called
    *  multiple times and ends up thinking it is being used concurrently.
    */
   @Test def cleanLinkingState(): AsyncResult = await {
-    class DummyException extends Exception
-
     val badSeq = new IndexedSeq[IRFile] {
       def apply(x: Int): IRFile = throw new DummyException()
       def length: Int = throw new DummyException()

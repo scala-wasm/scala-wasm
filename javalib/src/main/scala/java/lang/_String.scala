@@ -17,18 +17,17 @@ import scala.annotation.{switch, tailrec}
 import scala.scalajs.js
 import scala.scalajs.js.JSStringOps.enableJSStringOps
 import scala.scalajs.LinkingInfo
-import scala.scalajs.LinkingInfo.{ESVersion, moduleKind}
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.{ESVersion, esVersion, linkTimeIf, moduleKind}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmComponent, WasmModule}
 
 import java.lang.constant.{Constable, ConstantDesc}
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.util.{Comparator, Locale}
 import java.util.Objects.requireNonNull
+import java.util.ScalaOps._
 import java.util.function._
 import java.util.regex._
-
-import java.util.ScalaOps._
 
 /* This is the implementation of java.lang.String, which is a hijacked class.
  * Its instances are primitive strings. Constructors are not emitted.
@@ -56,17 +55,14 @@ final class _String private () // scalastyle:ignore
   def charAt(index: Int): Char =
     throw new Error("stub") // body replaced by the compiler back-end
 
-  // Wasm intrinsic
+  // Wasm-with-JS intrinsic
   def codePointAt(index: Int): Int = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      Character.codePointAtImpl(this, index)
+    LinkingInfo.linkTimeIf(
+        (moduleKind != WasmModule && moduleKind != WasmComponent) && esVersion >= ESVersion.ES2015) {
+      charAt(index) // bounds check
+      this.asInstanceOf[js.Dynamic].codePointAt(index).asInstanceOf[Int]
     } {
-      if (LinkingInfo.esVersion >= ESVersion.ES2015) {
-        charAt(index) // bounds check
-        this.asInstanceOf[js.Dynamic].codePointAt(index).asInstanceOf[Int]
-      } else {
-        Character.codePointAtImpl(this, index)
-      }
+      Character.codePointAtImpl(this, index)
     }
   }
 
@@ -158,6 +154,28 @@ final class _String private () // scalastyle:ignore
     // scalastyle:on return
   }
 
+  // Like compareToIgnoreCase when we know both strings are ASCII-only
+  private[java] def asciiCompareToIgnoreCase(str: String): Int = {
+    // scalastyle:off return
+    @inline def asciiCaseFold(c: Char): Int =
+      if (c >= 'A' && c <= 'Z') c.toInt - 'A' + 'a'
+      else c.toInt
+
+    val thisLength = this.length()
+    val strLength = str.length()
+    val minLength = Math.min(thisLength, strLength)
+
+    var i = 0
+    while (i != minLength) {
+      val cmp = asciiCaseFold(this.charAt(i)) - asciiCaseFold(str.charAt(i))
+      if (cmp != 0)
+        return cmp
+      i += 1
+    }
+    thisLength - strLength
+    // scalastyle:on return
+  }
+
   @inline
   def equalsIgnoreCase(anotherString: String): scala.Boolean = {
     // scalastyle:off return
@@ -178,7 +196,7 @@ final class _String private () // scalastyle:ignore
   }
 
   /** Performs case folding of a single code point for use by
-   *  `equalsIgnoreCase`, `compareToIgnoreCase` and `regionMatches`.
+   *  `equalsIgnoreCase`, `compareToIgnoreCase` and `regionMatchesIgnoreCase`.
    *
    *  This implementation respects the specification of those two methods,
    *  although that behavior does not generally conform to Unicode Case
@@ -202,8 +220,10 @@ final class _String private () // scalastyle:ignore
 
   @inline
   def endsWith(suffix: String): scala.Boolean = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      regionMatches(thisString.length() - suffix.length, suffix, 0, suffix.length)
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+      val thisLen = this.length()
+      val suffixLen = suffix.length()
+      suffixLen <= thisLen && substringExistsAt(suffix, thisLen - suffixLen)
     } {
       if (LinkingInfo.esVersion >= ESVersion.ES2015) {
         thisString.asInstanceOf[js.Dynamic]
@@ -264,43 +284,60 @@ final class _String private () // scalastyle:ignore
   def indexOf(ch: Int, fromIndex: Int): Int =
     indexOf(Character.toString(ch), fromIndex)
 
+  @inline
   def indexOf(str: String): Int = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
       indexOf(str, 0)
     } {
       thisString.jsIndexOf(str)
     }
   }
 
+  @inline
   def indexOf(str: String, fromIndex: Int): Int = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      val thisLen = thisString.length()
-      val strLen = str.length()
-
-      if (fromIndex >= thisLen) {
-        if (strLen == 0) thisLen else -1
-      } else {
-        val start = if (fromIndex < 0) 0 else fromIndex
-        if (strLen == 0) start
-        else {
-          var i = start
-          var found = -1
-          while (i <= thisLen - strLen && found == -1) {
-            var j = 0
-            var matches = true
-            while (j < strLen && matches) {
-              if (this.charAt(i + j) != str.charAt(j)) matches = false
-              j += 1
-            }
-            if (matches) found = i
-            i += 1
-          }
-          found
-        }
-      }
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+      indexOfImpl(str, fromIndex)
     } {
       thisString.jsIndexOf(str, fromIndex)
     }
+  }
+
+  private def indexOfImpl(str: String, fromIndex: Int): Int = {
+    // scalastyle:off return
+    val thisLen = thisString.length()
+    val strLen = str.length()
+
+    if (fromIndex >= thisLen) {
+      if (strLen == 0) thisLen else -1
+    } else {
+      val start = if (fromIndex < 0) 0 else fromIndex
+      var i = start
+      while (i <= thisLen - strLen) {
+        if (substringExistsAt(str, i))
+          return i
+        i += 1
+      }
+      -1
+    }
+    // scalastyle:on return
+  }
+
+  /** Tests whether the given `str` can be found at index `start` in this string.
+   *
+   *  This method assumes that 0 <= start and start + str.length() <= this.length().
+   */
+  @inline
+  private def substringExistsAt(str: String, start: Int): scala.Boolean = {
+    // scalastyle:off return
+    val strLen = str.length()
+    var i = 0
+    while (i != strLen) {
+      if (str.charAt(i) != this.charAt(start + i))
+        return false
+      i += 1
+    }
+    true
+    // scalastyle:on return
   }
 
   /* Just returning this string is a valid implementation for `intern` in
@@ -322,164 +359,223 @@ final class _String private () // scalastyle:ignore
 
   @inline
   def lastIndexOf(str: String): Int = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      val thisLen = thisString.length()
-      lastIndexOf(str, thisLen)
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+      lastIndexOf(str, thisString.length())
     } {
       thisString.jsLastIndexOf(str)
     }
-
   }
 
   @inline
   def lastIndexOf(str: String, fromIndex: Int): Int = {
     if (fromIndex < 0) -1
     else {
-      LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-        val thisLen = thisString.length()
-        val strLen = str.length()
-
-        if (fromIndex < 0) {
-          -1
-        } else if (strLen == 0) {
-          Math.min(fromIndex, thisLen)
-        } else {
-          val maxStartIndex = Math.min(fromIndex, thisLen - strLen)
-          var i = maxStartIndex
-          var found = -1
-
-          while (i >= 0) {
-            var j = 0
-            var matches = true
-
-            while (j < strLen && matches) {
-              if (thisString.charAt(i + j) != str.charAt(j)) {
-                matches = false
-              }
-              j += 1
-            }
-
-            if (matches) {
-              found = i
-              i = -1 // exit the loop
-            } else {
-              i -= 1
-            }
-          }
-
-          found
-        }
+      LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+        lastIndexOfImpl(str, fromIndex)
       } {
         thisString.jsLastIndexOf(str, fromIndex)
       }
     }
   }
 
+  private def lastIndexOfImpl(str: String, fromIndex: Int): Int = {
+    // scalastyle:off return
+    val thisLen = thisString.length()
+    val strLen = str.length()
+
+    var i = Math.min(fromIndex, thisLen - strLen)
+    while (i >= 0) {
+      if (substringExistsAt(str, i))
+        return i
+      i -= 1
+    }
+    -1
+    // scalastyle:on return
+  }
+
   @inline
   def matches(regex: String): scala.Boolean =
     Pattern.matches(regex, thisString)
 
-  /* Both regionMatches ported from
-   * https://github.com/gwtproject/gwt/blob/master/user/super/com/google/gwt/emul/java/lang/String.java
-   */
+  @inline // ignoreCase is most likely constant at call-site
   def regionMatches(ignoreCase: scala.Boolean, toffset: Int, other: String,
       ooffset: Int, len: Int): scala.Boolean = {
+    if (ignoreCase)
+      regionMatchesIgnoreCase(toffset, other, ooffset, len)
+    else
+      regionMatches(toffset, other, ooffset, len)
+  }
+
+  def regionMatches(toffset: Int, other: String, ooffset: Int,
+      len: Int): scala.Boolean = {
+    // scalastyle:off return
+
     val otherNonNull = requireNonNull(other)
 
-    // We must tolerate `len < 0`, so the regular tests in BoundsChecks do not apply
-    if ((toffset | ooffset) < 0 || len > this.length() - toffset ||
-        len > otherNonNull.length() - ooffset) {
+    if (regionMachesOutOfBounds(toffset, otherNonNull, ooffset, len)) {
       false
     } else if (len <= 0) {
       true
     } else {
-      val left = this.substring(toffset, toffset + len)
-      val right = otherNonNull.substring(ooffset, ooffset + len)
-      if (ignoreCase) left.equalsIgnoreCase(right) else left == right
+      // For strict equality, we can manipulate the char code units
+      var i = 0
+      while (i != len) {
+        if (this.charAt(toffset + i) != otherNonNull.charAt(ooffset + i))
+          return false
+        i += 1
+      }
+      true
     }
+
+    // scalastyle:on return
   }
 
-  @inline
-  def regionMatches(toffset: Int, other: String, ooffset: Int,
+  private def regionMatchesIgnoreCase(toffset: Int, other: String, ooffset: Int,
       len: Int): scala.Boolean = {
-    regionMatches(false, toffset, other, ooffset, len)
+    // scalastyle:off return
+
+    val otherNonNull = requireNonNull(other)
+
+    if (regionMachesOutOfBounds(toffset, otherNonNull, ooffset, len)) {
+      false
+    } else if (len <= 0) {
+      true
+    } else {
+      // When ignoring case, we have to work by code point
+      var i = 0
+      while (i != len) {
+        val thisCP = this.codePointAt(toffset + i)
+        if (caseFold(thisCP) != caseFold(otherNonNull.codePointAt(ooffset + i)))
+          return false
+        i += Character.charCount(thisCP)
+      }
+      true
+    }
+
+    // scalastyle:on return
+  }
+
+  /** Special bounds-check for `regionMatches`.
+   *
+   *  We must tolerate `len < 0`, so the regular tests in BoundsChecks do not apply.
+   */
+  @inline
+  private def regionMachesOutOfBounds(toffset: Int, other: String, ooffset: Int,
+      len: Int): scala.Boolean = {
+    ((toffset | ooffset) < 0) ||
+    (len > this.length() - toffset) ||
+    (len > other.length() - ooffset)
   }
 
   def repeat(count: Int): String = {
-    if (count < 0) {
+    if (count < 0)
       throw new IllegalArgumentException
-    } else {
-      LinkingInfo.linkTimeIf(
-          LinkingInfo.esVersion >= ESVersion.ES2015 &&
-          moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
-        /* This will throw a `js.RangeError` if `count` is too large, instead of
-         * an `OutOfMemoryError`. That's fine because the behavior of `repeat` is
-         * not specified for `count` too large.
-         */
-        this.asInstanceOf[js.Dynamic].repeat(count).asInstanceOf[String]
-      } {
-        if (thisString == "" || count == 0) {
-          ""
-        } else if (thisString.length > (Int.MaxValue / count)) {
-          throw new OutOfMemoryError
-        } else {
-          var str = thisString
-          val resultLength = thisString.length * count
-          var remainingIters = 31 - Integer.numberOfLeadingZeros(count)
-          while (remainingIters > 0) {
-            str += str
-            remainingIters -= 1
-          }
-          LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-            str += str.substring(0, resultLength - str.length)
-          } {
-            str += str.jsSubstring(0, resultLength - str.length)
-          }
-          str
-        }
-      }
-    }
-  }
 
-  @inline
-  def replace(oldChar: Char, newChar: Char): String =
-    replace(oldChar.toString, newChar.toString)
-
-  @inline
-  def replace(target: CharSequence, replacement: CharSequence): String = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      replaceInternal(target, replacement)
+    LinkingInfo.linkTimeIf(
+        (moduleKind != WasmModule && moduleKind != WasmComponent) && esVersion >= ESVersion.ES2015) {
+      /* This will throw a `js.RangeError` if `count` is too large, instead of
+       * an `OutOfMemoryError`. That's fine because the behavior of `repeat` is
+       * not specified for `count` too large.
+       */
+      this.asInstanceOf[js.Dynamic].repeat(count).asInstanceOf[String]
     } {
-      thisString.jsSplit(target.toString).join(replacement.toString)
+      if (thisString == "" || count == 0) {
+        ""
+      } else if (thisString.length > (Int.MaxValue / count)) {
+        throw new OutOfMemoryError
+      } else {
+        var str = thisString
+        val resultLength = thisString.length * count
+        var remainingIters = 31 - Integer.numberOfLeadingZeros(count)
+        while (remainingIters > 0) {
+          str += str
+          remainingIters -= 1
+        }
+        str += str.substring(0, resultLength - str.length)
+        str
+      }
     }
   }
 
-  private def replaceInternal(target: CharSequence, replacement: CharSequence): String = {
-    val index = indexOf(target.toString, 0)
-    if (index == -1) {
+  def replace(oldChar: Char, newChar: Char): String = {
+    // Dedicated implementation to avoid working on indexOf's with Strings
+
+    if (newChar == oldChar) {
+      // Experimentally, the JVM returns the same string if the chars are identical.
       thisString
-    } else if (target.toString.isEmpty()) {
-      val buffer = new StringBuilder(length + (replacement.length * (length + 1)))
-      buffer.append(replacement)
-      for (i <- 0 until length) {
-        buffer.append(charAt(i))
-        buffer.append(replacement)
-      }
-      buffer.toString()
     } else {
-      val buffer = new StringBuilder()
-      val targetLength = target.length()
-      var curIdx = index
-      var tail = 0
-      while (curIdx != -1) {
-        buffer.append(thisString, tail, curIdx)
-        buffer.append(replacement)
-        tail = curIdx + targetLength
-        curIdx = indexOf(target.toString, tail)
+      val len = length()
+      var pos = 0
+      while (pos != len && charAt(pos) != oldChar)
+        pos += 1
+      if (pos == len) {
+        /* The JavaDoc specifically says that the same string is returned if
+         * oldChar is not found at all. We cannot observe the difference in
+         * Scala.js, because equal strings compare eq as well, but it can
+         * result in a different performance profile.
+         */
+        thisString
+      } else {
+        var result = substring(0, pos)
+        while ({
+          // do
+          pos += 1
+          val prevPos = pos
+          while (pos != len && charAt(pos) != oldChar)
+            pos += 1
+          result = result + newChar + substring(prevPos, pos)
+          // while
+          pos != len
+        }) ()
+        result
       }
-      buffer.append(thisString, tail, length)
-      buffer.toString
     }
+  }
+
+  @inline // because the arguments are most likely String's at call site
+  def replace(target: CharSequence, replacement: CharSequence): String =
+    replaceImpl(target.toString(), replacement.toString())
+
+  private def replaceImpl(target: String, replacement: String): String = {
+    if (replacement == target) {
+      // Experimentally, the JVM returns the same string if the inputs are identical.
+      thisString
+    } else if (target.isEmpty()) {
+      replaceImplEmptyTarget(replacement)
+    } else {
+      val len = length()
+      var pos = indexOf(target)
+      if (pos < 0) {
+        /* Unlike for replace(char, char), the JavaDoc does not specify to
+         * return the same string. However, experimentally, the JVM does.
+         */
+        thisString
+      } else {
+        val targetLength = target.length()
+        var result = substring(0, pos)
+        while ({
+          val prevPos = pos + targetLength
+          pos = indexOf(target, prevPos)
+          if (pos < 0)
+            pos = len
+          result = result + replacement + substring(prevPos, pos)
+          pos != len
+        }) ()
+        result
+      }
+    }
+  }
+
+  /** Slow path for replaceImpl when the target is empty.
+   *
+   *  The iteration must handle indices differently enough not to burden the
+   *  regular case with it.
+   */
+  private def replaceImplEmptyTarget(replacement: String): String = {
+    var result = replacement
+    for (i <- 0 until length())
+      result = result + charAt(i) + replacement
+    result
   }
 
   def replaceAll(regex: String, replacement: String): String =
@@ -497,8 +593,8 @@ final class _String private () // scalastyle:ignore
 
   @inline
   def startsWith(prefix: String): scala.Boolean = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      regionMatches(0, prefix, 0, prefix.length())
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+      prefix.length() <= this.length() && substringExistsAt(prefix, 0)
     } {
       if (LinkingInfo.esVersion >= ESVersion.ES2015) {
         thisString.asInstanceOf[js.Dynamic]
@@ -524,18 +620,16 @@ final class _String private () // scalastyle:ignore
      * *only if* the JVM throws an NPE (but not always).
      */
 
-    toffset <= length() && toffset >= 0 && {
-      LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-        regionMatches(toffset, prefix, 0, prefix.length())
+    !BoundsChecks.isIndexInclusiveInvalid(toffset, length()) && {
+      LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+        prefix.length() <= this.length() - toffset && substringExistsAt(prefix, toffset)
       } {
-        !BoundsChecks.isIndexInclusiveInvalid(toffset, length()) && {
-          if (LinkingInfo.esVersion >= ESVersion.ES2015) {
-            thisString.asInstanceOf[js.Dynamic]
-              .startsWith(requireNonNull(prefix), toffset)
-              .asInstanceOf[scala.Boolean]
-          } else {
-            thisString.jsSubstring(toffset, toffset + prefix.length()) == prefix
-          }
+        if (LinkingInfo.esVersion >= ESVersion.ES2015) {
+          thisString.asInstanceOf[js.Dynamic]
+            .startsWith(requireNonNull(prefix), toffset)
+            .asInstanceOf[scala.Boolean]
+        } else {
+          thisString.jsSubstring(toffset, toffset + prefix.length()) == prefix
         }
       }
     }
@@ -545,20 +639,20 @@ final class _String private () // scalastyle:ignore
   def subSequence(beginIndex: Int, endIndex: Int): CharSequence =
     substring(beginIndex, endIndex)
 
-  // Wasm intrinsic
+  // Wasm-with-JS intrinsic
   @inline
   def substring(beginIndex: Int): String = {
-    if (BoundsChecks.isIndexInclusiveInvalid(beginIndex, length()))
-      charAt(beginIndex)
-
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
       this.substring(beginIndex, thisString.length)
     } {
+      if (BoundsChecks.isIndexInclusiveInvalid(beginIndex, length()))
+        charAt(beginIndex)
+
       thisString.jsSubstring(beginIndex)
     }
   }
 
-  // Wasm intrinsic
+  // Wasm-with-JS intrinsic
   @inline
   def substring(beginIndex: Int, endIndex: Int): String = {
     val count = endIndex - beginIndex
@@ -570,15 +664,14 @@ final class _String private () // scalastyle:ignore
       charAt(endIndex)
     }
 
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      val length = thisString.length
-      val builder = new StringBuilder(endIndex - beginIndex)
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+      var result: String = ""
       var i = beginIndex
       while (i < endIndex) {
-        builder.append(thisString.charAt(i))
+        result += thisString.charAt(i)
         i += 1
       }
-      builder.toString
+      result
     } {
       thisString.jsSubstring(beginIndex, endIndex)
     }
@@ -761,24 +854,10 @@ final class _String private () // scalastyle:ignore
   }
 
   @inline
-  def toLowerCase(): String = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      this.asInstanceOf[_String].toLowerCaseImpl()
-    } {
-      this.asInstanceOf[js.Dynamic].toLowerCase().asInstanceOf[String]
-    }
-  }
-
-  private def toLowerCaseImpl(): String = {
-    replaceCharsAtIndex { i =>
-      (charAt(i): @switch) match {
-        // TODO: final sigma
-        case '\u03A3' => "\u03C2"
-        case '\u0130' => "\u0069\u0307"
-        case _        => null
-      }
-    }.asInstanceOf[_String]
-      .toCase(false)
+  def toLowerCase(): String = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    UnicodeData.fullToLowerCase(thisString)
+  } {
+    this.asInstanceOf[js.Dynamic].toLowerCase().asInstanceOf[String]
   }
 
   def toUpperCase(locale: Locale): String = {
@@ -861,52 +940,10 @@ for (cp <- 0 to Character.MAX_CODE_POINT) {
   }
 
   @inline
-  def toUpperCase(): String = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      replaceCharsAtIndex { i =>
-        val c = this.charAt(i)
-        if (c < 0x80) null // fast-forward ASCII characters
-        else StringSpecialCasing.toUpperCase.get(c)
-      }.asInstanceOf[_String].toCase(true)
-    } {
-      this.asInstanceOf[js.Dynamic].toUpperCase().asInstanceOf[String]
-    }
-  }
-
-  private def toCase(toUpper: scala.Boolean): String = {
-    def convert(ch: scala.Char): scala.Char =
-      if (toUpper) Character.toUpperCase(ch)
-      else Character.toLowerCase(ch)
-
-    val length = this.length()
-    if (length == 0) return this.thisString
-    val buf = new StringBuilder(length)
-    var i = 0
-    while (i < length) {
-      val high = charAt(i)
-      i += 1
-      if (Character.isHighSurrogate(high)) {
-        if (i < length) {
-          val low = charAt(i)
-          i += 1
-          if (Character.isLowSurrogate(low)) {
-            val cp = Character.toCodePoint(high, low)
-            val cased = convert(cp.toChar)
-            buf.append(Character.toChars(cased))
-          } else {
-            buf.append(convert(high))
-            buf.append(convert(low))
-          }
-        } else {
-          // one high surrogate
-          buf.append(convert(high))
-        }
-      } else {
-        // normal case
-        buf.append(convert(high))
-      }
-    }
-    buf.toString
+  def toUpperCase(): String = linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
+    UnicodeData.fullToUpperCase(thisString)
+  } {
+    this.asInstanceOf[js.Dynamic].toUpperCase().asInstanceOf[String]
   }
 
   /** Replaces special characters in this string (possibly in special contexts)
@@ -1035,91 +1072,159 @@ for (cp <- 0 to Character.MAX_CODE_POINT) {
     start == len
   }
 
-  // (line, isLastLine) -> ()
-  @inline private def foreachLine(f: BiFunction[String, scala.Boolean, Unit]): Unit = {
-    val len = length()
-    var idx = 0
-    var last = 0
-    while (idx < len) {
-      val c = charAt(idx)
-      if (c == '\n' || c == '\r') {
-        val line = substring(last, idx)
-        if (c == '\r' && idx + 1 < len && charAt(idx + 1) == '\n')
-          idx += 1
-        last = idx + 1
-        f(line, last == len)
-      }
-      idx += 1
-    }
-    // make sure we add the last segment, but not the last new line
-    if (last != len)
-      f(substring(last), true)
-  }
-
   def indent(n: Int): String = {
-    val out = new StringBuilder()
+    def forEachLn(f: Function[String, String]): String = {
+      var out = ""
+      val len = length()
+      var idx = 0
+      var last = 0
+      while (idx != len) {
+        val c = charAt(idx)
+        if (c == '\n' || c == '\r') {
+          out = out + f(substring(last, idx)) + '\n'
+          if (c == '\r' && idx + 1 < len && charAt(idx + 1) == '\n')
+            idx += 1
+          last = idx + 1
+        }
+        idx += 1
+      }
+      if (last != len)
+        out = out + f(substring(last)) + '\n'
+      out
+    }
+
     if (n < 0) {
-      foreachLine { (l, isLastLine) =>
+      forEachLn { l =>
         // n is negative here
         var idx = 0
         val lim = if (l.length() <= -n) l.length() else -n
         while (idx < lim && Character.isWhitespace(l.charAt(idx)))
           idx += 1
-        out.append(l.substring(idx) + "\n")
+        l.substring(idx)
       }
-      out.toString()
     } else {
       val padding = " ".asInstanceOf[_String].repeat(n)
-      foreachLine { (l, _) =>
-        out.append(padding + l + "\n")
-      }
-      out.toString()
+      forEachLn(padding + _)
     }
   }
 
-  def stripIndent(): String = {
-    if (isEmpty()) {
-      ""
-    } else {
-      import Character.{isWhitespace => isWS}
-      // splitLines discards the last NL if it's empty so we identify it here first
-      val trailingNL = charAt(length() - 1) match {
-        // this also covers the \r\n case via the last \n
-        case '\r' | '\n' => true
-        case _           => false
-      }
+  @noinline
+  def stripIndent(): String =
+    stripGivenIndent(determineIndent())
 
-      var i = 0
-      var minLeading = Int.MaxValue
-
-      foreachLine { (l, isLastLine) =>
-        // count the last line even if blank
-        if (isLastLine || !l.asInstanceOf[_String].isBlank()) {
-          var idx = 0
-          while (idx < l.length() && isWS(l.charAt(idx)))
-            idx += 1
-          if (idx < minLeading)
-            minLeading = idx
-        }
+  /** Computes the "minimum indentation" for `stripIndent()`. */
+  @inline // single call site
+  private def determineIndent(): Int = {
+    val len = length()
+    var minIndent = Int.MaxValue
+    var currentLineLeading = 0
+    var i = 0
+    while (i != len) {
+      val c = charAt(i)
+      if (c == '\n' || c == '\r') {
+        /* Reset currentLineLeading for the next line.
+         * We will come here in the middle of a \r\n pair, but that is a no-op.
+         * If the line was entirely blank, this ignores it, as intended.
+         */
+        currentLineLeading = 0
+      } else if (currentLineLeading < 0) {
+        // Past leading whitespace of this line; keep going
+      } else if (Character.isWhitespace(c)) {
+        // Still in the initial whitespace streak
+        currentLineLeading += 1
+      } else {
+        // End of streak; update `minIndent`
+        if (currentLineLeading < minIndent)
+          minIndent = currentLineLeading
+        currentLineLeading = -1 // not in the leading whitespace anymore
       }
-      // if trailingNL, then the last line is zero width
-      if (trailingNL || minLeading == Int.MaxValue)
-        minLeading = 0
-
-      var out = ""
-      foreachLine { (line, isLastLine) =>
-        if (!line.asInstanceOf[_String].isBlank()) {
-          // we strip the computed leading WS and also any *trailing* WS
-          out += line.substring(minLeading).asInstanceOf[_String].stripTrailing()
-        }
-        // different from indent, we don't add an LF at the end unless there's already one
-        if (!isLastLine)
-          out += "\n"
-      }
-      if (trailingNL)
-        out += "\n"
-      out
+      i += 1
     }
+    if (currentLineLeading >= 0 && currentLineLeading < minIndent) {
+      // We must count the last line even if blank
+      minIndent = currentLineLeading
+    }
+
+    if (minIndent == Int.MaxValue)
+      0
+    else
+      minIndent
+  }
+
+  /** Performs the changes for `stripIndent()`, assuming `indent` whitespace
+   *  characters to remove.
+   *
+   *  This method assumes that all lines start with at least `indent`
+   *  whitespace characters, or are entirely blank.
+   *
+   *  Blank lines are emptied. Trailing whitespace is removed. All newline
+   *  combinations are normalized to LF.
+   */
+  @inline // single call site
+  private def stripGivenIndent(indent: Int): String = {
+    val len = length()
+
+    /* Find the end of the line starting at index `i`.
+     * If it ends in a \r\n sequence, returns the position of the \n character.
+     * Otherwise, return the position of the (unique) \r or \n character.
+     */
+    @inline @tailrec
+    def seekEOL(i: Int): Int = {
+      if (i == len) {
+        // end of string
+        i
+      } else {
+        val c = charAt(i)
+        if (c == '\n') {
+          // end of line with LF
+          i
+        } else if (c == '\r') {
+          // end of line with CR or CRLF
+          val iPlus1 = i + 1
+          if (iPlus1 != len && charAt(iPlus1) == '\n')
+            iPlus1
+          else
+            i
+        } else {
+          // not the end of the line
+          seekEOL(i + 1)
+        }
+      }
+    }
+
+    var out = ""
+    var i = 0
+
+    while (i != len) {
+      /* Find the bounds of the current line.
+       * We must start seeking at `i`, not `startOfDedentedLine`, in case it is
+       * a blank line shorter than the `indent`.
+       */
+      val startOfDedentedLine = i + indent
+      i = seekEOL(i)
+
+      if (startOfDedentedLine >= i) {
+        // This must be a blank line; ignore
+      } else {
+        /* Find the start of the trailing whitespace characters.
+         * If the line ended in CRLF, this goes back across the CR as well.
+         */
+        var trailingWS = i
+        while (trailingWS != startOfDedentedLine && Character.isWhitespace(charAt(trailingWS - 1)))
+          trailingWS -= 1
+
+        // Send the segment [startOfDedentedLine, trailingWS) to the output
+        out += substring(startOfDedentedLine, trailingWS)
+      }
+
+      // Add a new line and move to the next line, unless this is the last line
+      if (i != len) {
+        out += '\n'
+        i += 1
+      }
+    }
+
+    out
   }
 
   def translateEscapes(): String = {
@@ -1196,6 +1301,9 @@ object _String { // scalastyle:ignore
       def compare(o1: String, o2: String): Int = o1.compareToIgnoreCase(o2)
     }
   }
+
+  @inline private[java] def fromString(s: String): _String =
+    s.asInstanceOf[_String]
 
   // Constructors
 
@@ -1298,4 +1406,5 @@ object _String { // scalastyle:ignore
 
   def format(l: Locale, format: String, args: Array[AnyRef]): String =
     new java.util.Formatter(l).format(format, args).toString()
+
 }

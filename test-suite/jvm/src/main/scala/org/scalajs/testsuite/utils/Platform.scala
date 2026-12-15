@@ -34,10 +34,10 @@ object Platform {
 
   final val executingInWebAssembly = false
 
-  final val isMinimalWasmModule = false
   final val isWasmComponent = false
 
   final val executingInPureWebAssembly = false
+  final val isWasmModule = false
 
   def usesClosureCompiler: Boolean = false
 
