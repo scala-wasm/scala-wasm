@@ -51,6 +51,9 @@ private[wasmemitter] final class DataStringPool extends StringPool {
     })
   }
 
+  def getConstantStringDataForTypeData(str: String): List[Instr] =
+    getConstantStringDataInstr(str) :+ RefNull(HeapType.None)
+
   /** Returns the list of instructions that load the given constant string.
    *
    *  The resulting list is *not* a Wasm constant expression, since it includes
@@ -60,14 +63,14 @@ private[wasmemitter] final class DataStringPool extends StringPool {
     getConstantStringDataInstr(str) :+ Call(genFunctionID.stringLiteral)
 
   def getEmptyStringInstr(): Instr =
-    GlobalGet(genGlobalID.emptyStringArray)
+    GlobalGet(genGlobalID.emptyString)
 
   /** Returns the list of 3 constant integers that must be passed to `stringLiteral`.
    *
    *  The resulting list is a Wasm constant expression, and hence can be used
    *  in the initializer of globals.
    */
-  def getConstantStringDataInstr(str: String): List[I32Const] = {
+  private def getConstantStringDataInstr(str: String): List[I32Const] = {
     val data = register(str)
     List(
       I32Const(data.offset),
@@ -88,16 +91,16 @@ private[wasmemitter] final class DataStringPool extends StringPool {
       )
     )
 
-    ctx.addGlobal(
+    ctx.moduleBuilder.addGlobal(
       Global(
         genGlobalID.stringLiteralCache,
         OriginalName("stringLiteralCache"),
         isMutable = false,
-        RefType(genTypeID.externrefArray),
+        RefType(genTypeID.wasmStringArray),
         Expr(
           List(
             I32Const(nextIndex), // number of entries in the pool
-            ArrayNewDefault(genTypeID.externrefArray)
+            ArrayNewDefault(genTypeID.wasmStringArray)
           )
         )
       )

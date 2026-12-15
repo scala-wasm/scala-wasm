@@ -71,16 +71,18 @@ class ArrayList[E] private (innerInit: AnyRef, private var _size: Int)
   def trimToSize(): Unit = {
     linkTimeIf(isWebAssembly) {
       resizeTo(size())
-    } {}
-    // We ignore this in JS as js.Array doesn't support explicit pre-allocation
+    } {
+      // We ignore this in JS as js.Array doesn't support explicit pre-allocation
+    }
   }
 
   def ensureCapacity(minCapacity: Int): Unit = {
     linkTimeIf(isWebAssembly) {
       if (innerWasm.length < minCapacity)
         resizeTo(roundUpToPowerOfTwo(minCapacity))
-    } {}
-    // We ignore this in JS as js.Array doesn't support explicit pre-allocation
+    } {
+      // We ignore this in JS as js.Array doesn't support explicit pre-allocation
+    }
   }
 
   def size(): Int = {
@@ -185,7 +187,7 @@ class ArrayList[E] private (innerInit: AnyRef, private var _size: Int)
   override protected def removeRange(fromIndex: Int, toIndex: Int): Unit = {
     val count = BoundsChecks.checkStartEnd(fromIndex, toIndex, size())
     linkTimeIf(isWebAssembly) {
-      if (fromIndex != toIndex) {
+      if (count != 0) {
         System.arraycopy(innerWasm, toIndex, innerWasm, fromIndex, size() - toIndex)
         val newSize = size() - count
         Arrays.fill(innerWasm, newSize, size(), null) // free references for GC

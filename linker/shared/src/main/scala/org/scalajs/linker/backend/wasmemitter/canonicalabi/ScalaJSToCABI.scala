@@ -14,7 +14,7 @@ import org.scalajs.linker.backend.webassembly.{Identitities => wanme}
 import org.scalajs.linker.backend.webassembly.Types.{FunctionType => Sig}
 import org.scalajs.linker.backend.webassembly.component.Flatten
 
-import org.scalajs.linker.backend.wasmemitter.WasmContext
+import org.scalajs.linker.backend.wasmemitter.{SWasmGen, WasmContext}
 import org.scalajs.linker.backend.wasmemitter.VarGen._
 import org.scalajs.linker.backend.wasmemitter.SpecialNames
 import org.scalajs.linker.backend.wasmemitter.TypeTransformer.transformSingleType
@@ -48,7 +48,7 @@ object ScalaJSToCABI {
         val offset = fb.addLocal(NoOriginalName, watpe.Int32)
         val units = fb.addLocal(NoOriginalName, watpe.Int32)
 
-        fb += wa.RefCast(watpe.RefType.nullable(genTypeID.wasmString))
+        fb += wa.RefCast(watpe.RefType.nullable(genTypeID.StringStruct))
         fb += wa.Call(genFunctionID.cabiStoreString)
         // now we have [i32(string offset), i32(string units)] on stack
         fb += wa.LocalSet(units)
@@ -194,7 +194,7 @@ object ScalaJSToCABI {
         val offset = fb.addLocal(NoOriginalName, watpe.Int32)
         val units = fb.addLocal(NoOriginalName, watpe.Int32)
 
-        fb += wa.RefCast(watpe.RefType.nullable(genTypeID.wasmString))
+        fb += wa.RefCast(watpe.RefType.nullable(genTypeID.StringStruct))
         fb += wa.Call(genFunctionID.cabiStoreString) // baseAddr, units
 
         fb += wa.LocalSet(units)
@@ -562,13 +562,14 @@ object ScalaJSToCABI {
     }
   }
 
-  private def genUnbox(fb: FunctionBuilder, targetTpe: PrimTypeWithRef): Unit = {
+  private def genUnbox(fb: FunctionBuilder, targetTpe: PrimTypeWithRef)(
+      implicit ctx: WasmContext): Unit = {
     targetTpe match {
       case NothingType | NullType =>
         throw new AssertionError(s"Unexpected unboxing to $targetTpe")
       case VoidType           =>
       case p: PrimTypeWithRef =>
-        fb += wa.Call(genFunctionID.unbox(p.primRef))
+        SWasmGen.genUnbox(fb, p)
     }
   }
 }

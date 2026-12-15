@@ -17,8 +17,7 @@ import java.util.function._
 
 import scala.scalajs.js
 import scala.scalajs.LinkingInfo
-import scala.scalajs.LinkingInfo.{ESVersion, moduleKind}
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.ESVersion
 
 /* This is a hijacked class. Its instances are primitive numbers.
  * Constructors are not emitted.
@@ -117,6 +116,54 @@ object Integer {
     IntegerLong.parseUnsignedImpl(s, radix, overflowBarrier)
   }
 
+  /** Computes `saturate(parse(s) + add)`.
+   *
+   *  `s` must be a syntactically valid ASCII-only integer string, i.e.,
+   *  an optional leading `+` or `-` sign, followed by 1 or more ASCII digits.
+   *
+   *  The parsing and addition are performed with infinite precision.
+   *  `saturate` clamps the result within the valid `Int` range.
+   *
+   *  This method never throws.
+   */
+  @inline private[java] def parseASCIIIntSyntaxOKAddAndSaturate(s: String, add: Int): Int = {
+    LinkingInfo.linkTimeIf(LinkingInfo.isWebAssembly) {
+      parseASCIIIntSyntaxOKAddAndSaturateWasm(s, add)
+    } {
+      // Double.toInt saturates
+      (js.Dynamic.global.parseInt(s, 10).asInstanceOf[scala.Double] + add.toDouble).toInt
+    }
+  }
+
+  private def parseASCIIIntSyntaxOKAddAndSaturateWasm(s: String, add: Int): Int = {
+    val len = s.length()
+
+    val negative = s.charAt(0) == '-'
+
+    var i = 0
+    while (i != len && s.charAt(i) <= '0') // also skips sign chars
+      i += 1
+
+    val remainingLength = len - i
+    if (remainingLength <= 10) { // length of the largest int
+      // We use a long so that we do not need to worry about overflow
+      var longResult = 0L
+      while (i != len) {
+        longResult = (longResult * 10) + (s.charAt(i) - '0')
+        i += 1
+      }
+      if (negative)
+        longResult = -longResult
+      Math.clamp(longResult + add.toLong, Int.MinValue, Int.MaxValue)
+    } else {
+      // abs(parse(s)) >= 10^10 > 2*(2^31)  -->  abs(parse(s)) - abs(add) > 2^31
+      if (negative)
+        Int.MinValue
+      else
+        Int.MaxValue
+    }
+  }
+
   @inline def toString(i: scala.Int): String = "" + i
 
   @inline def toUnsignedString(i: Int, radix: Int): String =
@@ -179,17 +226,11 @@ object Integer {
     parse(s, base)
   }
 
-  @inline def compare(x: scala.Int, y: scala.Int): scala.Int = {
-    if (x == y) 0
-    else if (x < y) -1
-    else 1
-  }
+  @inline def compare(x: scala.Int, y: scala.Int): scala.Int =
+    Boolean.toInt(x > y) - Boolean.toInt(x < y)
 
-  @inline def compareUnsigned(x: scala.Int, y: scala.Int): scala.Int = {
-    if (x == y) 0
-    else if (unsigned_<(x, y)) -1
-    else 1
-  }
+  @inline def compareUnsigned(x: scala.Int, y: scala.Int): scala.Int =
+    Boolean.toInt(unsigned_>(x, y)) - Boolean.toInt(unsigned_<(x, y))
 
   @inline private[java] def unsigned_<(x: scala.Int, y: scala.Int): scala.Boolean =
     (x ^ SignBit) < (y ^ SignBit)
@@ -331,6 +372,13 @@ object Integer {
     }
   }
 
+  // Must be called only with valid radix
+  private def toStringImplWasm(i: scala.Int, radix: Int): String = {
+    val negative = i < 0
+    val abs = Math.abs(i)
+    IntegerLong.toStringWasmGenericImpl(abs, radix, negative)
+  }
+
   @inline def toUnsignedString(i: scala.Int): String = toUnsignedString(i, 10)
 
   @inline def hashCode(value: Int): Int = value.hashCode
@@ -340,8 +388,8 @@ object Integer {
   @inline def min(a: Int, b: Int): Int = Math.min(a, b)
 
   @inline private[this] def toStringBase(i: scala.Int, base: scala.Int): String = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      toStringWasmGenericImpl(i, base, false)
+    LinkingInfo.linkTimeIf(LinkingInfo.isWebAssembly) {
+      toUnsignedStringImplWasm(i, base)
     } {
       import js.JSNumberOps.enableJSNumberOps
       toUnsignedDouble(i).toString(base)
@@ -350,38 +398,6 @@ object Integer {
 
   // Must be called only with valid radix
   @noinline
-  private def toStringImplWasm(i: scala.Int, radix: Int): String = {
-    val negative = i < 0
-    val abs = Math.abs(i)
-    toStringWasmGenericImpl(abs, radix, negative)
-  }
-
-  @inline
-  private def toStringWasmGenericImpl(value0: scala.Int, radix: scala.Int,
-      negative: scala.Boolean): String = {
-    if (value0 == 0) {
-      "0"
-    } else {
-      val maxChars = 33 // worst case: sign + 32 base-2 digits
-      val buffer = new Array[Char](maxChars)
-      var pos = maxChars - 1
-      var value = value0
-
-      while (value != 0) {
-        val nextValue = Integer.divideUnsigned(value, radix)
-        val digit = value - radix * nextValue
-        buffer(pos) = ((if (digit < 10) '0'.toInt else 'a'.toInt - 10) + digit).toChar
-        pos -= 1
-        value = nextValue
-      }
-
-      if (negative) {
-        buffer(pos) = '-'
-        pos -= 1
-      }
-
-      new String(buffer, pos + 1, maxChars - pos - 1)
-    }
-  }
-
+  private def toUnsignedStringImplWasm(i: scala.Int, radix: Int): String =
+    IntegerLong.toStringWasmGenericImpl(i, radix, false)
 }

@@ -13,12 +13,11 @@
 package java.lang
 
 import java.lang.constant.{Constable, ConstantDesc}
-import java.util.regex.RegExpImpl
+import java.lang.dectoflt.Bellerophon
 
 import scala.scalajs.js
 import scala.scalajs.LinkingInfo
-import scala.scalajs.LinkingInfo.{linkTimeIf, moduleKind}
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.{linkTimeIf, ModuleKind}
 
 import Utils._
 
@@ -89,28 +88,20 @@ object Double {
   @inline def valueOf(s: String): Double = valueOf(parseDouble(s))
 
   // scalafmt: { align.tokens."+" = [{ code = "+" }, { code = "//" }] }
-  private[this] lazy val doubleStrPat = RegExpImpl.impl.compile(
-      "^"                        +
-      "[\\x00-\\x20]*"           + // optional whitespace
-      "("                        + // 1: entire input
-      "([+-]?)"                  + // 2: optional sign
-      "(?:"                      +
-      "(NaN)|"                   + // 3: NaN
-      "(Infinity)|"              + // 4: Infinity
-      "(?:"                      +
-      "("                        + // 5: decimal notation
-      "(?:(\\d+)(?:\\.(\\d*))?|" + // 6-7: w/ digit before .
-      "\\.(\\d+))"               + // 8: w/o digit before .
-      "(?:[eE]([+-]?\\d+))?"     + // 9: optional exponent with sign
-      ")"                        +
-      ")"                        +
-      "[fFdD]?"                  + // optional float / double specifier (ignored)
-      ")"                        +
-      ")"                        +
-      "[\\x00-\\x20]*"           + // optional whitespace
+
+  private[this] lazy val doubleStrPat = new js.RegExp(
+      "^"                  +
+      "[\\x00-\\x20]*("    + // optional whitespace
+      "[+-]?"              + // optional sign
+      "(?:NaN|Infinity|"   + // special cases
+      "(?:\\d+\\.?\\d*|"   + // literal w/  leading digit
+      "\\.\\d+)"           + // literal w/o leading digit
+      "(?:[eE][+-]?\\d+)?" + // optional exponent
+      ")[fFdD]?"           + // optional float / double specifier (ignored)
+      ")[\\x00-\\x20]*"    + // optional whitespace
       "$")
 
-  private[this] lazy val doubleStrHexPat = RegExpImpl.impl.compile(
+  private[this] lazy val doubleStrHexPat = new js.RegExp(
       "^"                  +
       "[\\x00-\\x20]*"     + // optional whitespace
       "([+-]?)"            + // optional sign
@@ -124,63 +115,44 @@ object Double {
 
   // scalafmt: {}
 
+  @inline
   def parseDouble(s: String): scala.Double = {
-    import RegExpImpl.impl
-    val groups = impl.exec(doubleStrPat, s)
-    if (impl.matches(groups)) {
-      linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-        parseDoubleWasm(s, groups)
-      } {
-        js.Dynamic.global.parseFloat(impl.get(groups, 1)).asInstanceOf[scala.Double]
-      }
-    } else {
-      parseDoubleSlowPath(s)
+    linkTimeIf(
+        LinkingInfo.moduleKind == ModuleKind.WasmModule || LinkingInfo.moduleKind == ModuleKind.WasmComponent) {
+      parseDoubleWasm(s)
+    } {
+      parseDoubleJS(s)
     }
   }
 
-  private def parseDoubleWasm(s: String, groups: RegExpImpl.impl.Repr): scala.Double = {
-    import java.math.BigInteger
-    import RegExpImpl.impl
-    import dectoflt.Bellerophon.bellerophonDouble
+  @noinline
+  private def parseDoubleWasm(s: String): scala.Double = {
+    FloatDouble.parseStringWasm(s, (f, e) => Bellerophon.bellerophonDouble(f, e),
+        hexMaxPrecisionChars = 15)
+  }
 
-    val absResult = if (impl.exists(groups, 3)) {
-      scala.Double.NaN
-    } else if (impl.exists(groups, 4)) {
-      scala.Double.PositiveInfinity
-    } else {
-      // Decimal notation
-      val integralPartStr = impl.getOrElse(groups, 6, "")
-      val fractionalPartStr =
-        impl.getOrElse(groups, 7, "") + impl.getOrElse(groups, 8, "")
-      val exponentStr = impl.getOrElse(groups, 9, "0")
-
-      val f = new BigInteger(integralPartStr + fractionalPartStr)
-      val e = Integer.parseInt(exponentStr) - fractionalPartStr.length()
-      bellerophonDouble(f, e)
-    }
-    val signStr = impl.get(groups, 2)
-    if (signStr == "-")
-      -absResult
+  @noinline
+  private def parseDoubleJS(s: String): scala.Double = {
+    val groups = doubleStrPat.exec(s)
+    if (groups != null)
+      js.Dynamic.global.parseFloat(undefOrForceGet[String](groups(1))).asInstanceOf[scala.Double]
     else
-      absResult
+      parseDoubleSlowPath(s)
   }
 
   // Slow path of `parseDouble` for hexadecimal notation and failure
   private def parseDoubleSlowPath(s: String): scala.Double = {
-    import RegExpImpl.impl
-
     def fail(): Nothing =
       throw new NumberFormatException(s"""For input string: "$s"""")
 
-    val groups = impl.exec(doubleStrHexPat, s)
-    if (!impl.matches(groups)) {
+    val groups = doubleStrHexPat.exec(s)
+    if (groups == null)
       fail()
-    }
 
-    val signStr = impl.get(groups, 1)
-    val integralPartStr = impl.get(groups, 2)
-    val fractionalPartStr = impl.get(groups, 3)
-    val binaryExpStr = impl.get(groups, 4)
+    val signStr = undefOrForceGet(groups(1))
+    val integralPartStr = undefOrForceGet(groups(2))
+    val fractionalPartStr = undefOrForceGet(groups(3))
+    val binaryExpStr = undefOrForceGet(groups(4))
 
     if (integralPartStr == "" && fractionalPartStr == "")
       fail()
@@ -279,42 +251,17 @@ object Double {
 
     val fullCorrection = correction1 + correction2
 
-    /* Note that we do not care too much about overflows and underflows when
-     * manipulating binary exponents and corrections, because the corrections
-     * are directly related to the length of the input string, so they cannot
-     * be *that* big (or we have bigger problems), and the final result needs
-     * to fit in the [-1024, 1023] range, which can only happen if the
-     * `binaryExp` (see below) did not stray too far from that range itself.
-     */
-
-    @inline def nativeParseInt(s: String, radix: Int): scala.Double =
-      js.Dynamic.global.parseInt(s, radix).asInstanceOf[scala.Double]
-
-    val mantissa = linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      val mantissaLong = Long.parseUnsignedLong(truncatedMantissaStr, 16)
-      // convert unsigned long to double
-      (mantissaLong >>> 32).toDouble * (1L << 32) + (mantissaLong & 0xffffffffL).toDouble
+    val mantissa = linkTimeIf(
+        LinkingInfo.moduleKind == ModuleKind.WasmModule || LinkingInfo.moduleKind == ModuleKind.WasmComponent) {
+      Long.toUnsignedDouble(Long.parseUnsignedLong(truncatedMantissaStr, 16))
     } {
-      nativeParseInt(truncatedMantissaStr, 16)
+      js.Dynamic.global.parseInt(truncatedMantissaStr, 16).asInstanceOf[scala.Double]
     }
     // Assert: mantissa != 0.0 && mantissa != scala.Double.PositiveInfinity
 
-    val binaryExp = linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      if (binaryExpStr.length() > 11) {
-        if (binaryExpStr.charAt(0) == '-') Int.MinValue
-        else Int.MaxValue
-      } else {
-        val binaryExpLong = Long.parseLong(binaryExpStr)
-        if (binaryExpLong > Int.MaxValue.toLong) Int.MaxValue
-        else if (binaryExpLong < Int.MinValue.toLong) Int.MinValue
-        else binaryExpLong.toInt
-      }
-    } {
-      val binaryExpDouble = nativeParseInt(binaryExpStr, 10)
-      binaryExpDouble.toInt // caps to [MinValue, MaxValue]
-    }
+    val binaryExp = Integer.parseASCIIIntSyntaxOKAddAndSaturate(binaryExpStr, fullCorrection)
 
-    Math.scalb(mantissa, binaryExp + fullCorrection)
+    Math.scalb(mantissa, binaryExp)
 
     // scalastyle:on return
   }

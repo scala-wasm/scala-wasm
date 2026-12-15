@@ -669,12 +669,13 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
       // Generate members (constructor + methods)
 
       val methodsBuilder = List.newBuilder[js.MethodDef]
-      val jsNativeMembersBuilder = List.newBuilder[js.JSNativeMemberDef]
+      val topLevelImportDefsBuilder = List.newBuilder[js.TopLevelImportDef]
+      val wasmExportDefsBuilder = List.newBuilder[js.TopLevelWasmMethodExportDef]
       val witNativeMembersBuilder = List.newBuilder[js.WitNativeMemberDef]
       val witExportDefsBuilder = List.newBuilder[js.WitExportDef]
       val isWitResourceClass = isWasmWitResourceType(sym)
 
-      for (dd <- collectDefDefs(cd.impl)) {
+      for (dd <- collectDefDefs(impl)) {
         if (isWitResourceClass && (dd.symbol.hasAnnotation(WitResourceMethodAnnotation) ||
               dd.symbol.hasAnnotation(WitResourceDropAnnotation))) {
           val annot = sym.getAnnotation(WitResourceImportAnnotation).get
@@ -707,21 +708,38 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
         } else if (isWasmWitResourceConstructor(dd.symbol)) {
           witNativeMembersBuilder ++= genWitResourceConstructor(dd)
         } else if (dd.symbol.hasAnnotation(JSNativeAnnotation)) {
-          jsNativeMembersBuilder += genJSNativeMemberDef(dd)
+          topLevelImportDefsBuilder += genJSNativeMemberDef(dd)
         } else if (jsInterop.witExportOf(dd.symbol).isDefined) {
           val info = jsInterop.witExportOf(dd.symbol).get
           for (method <- genMethod(dd)) {
             methodsBuilder += method
             witExportDefsBuilder += genWitExportDef(info, dd.symbol, method)
           }
+        } else if (dd.symbol.hasAnnotation(WasmImportAnnotation)) {
+          topLevelImportDefsBuilder += genWasmImportedMethodDef(dd)
         } else {
-          methodsBuilder ++= genMethod(dd)
+          val methods = genMethod(dd)
+          methodsBuilder ++= methods
+
+          // register TopLevelWasmMethodExportDef if the method is annotated with `@WasmExport`
+          for {
+            annot <- dd.symbol.getAnnotation(WasmExportAnnotation)
+            exportName <- annot.stringArg(0)
+            method <- methods
+          } {
+            val exportTarget = genWasmExportedMethodForwarder(dd, method)
+            methodsBuilder += exportTarget
+
+            wasmExportDefsBuilder += js.TopLevelWasmMethodExportDef(
+                jswkn.DefaultModuleID, exportName, exportTarget.name.name)(
+                exportTarget.pos)
+          }
         }
       }
 
       val fields = if (!isHijacked) genClassFields(cd) else Nil
 
-      val jsNativeMembers = jsNativeMembersBuilder.result()
+      val topLevelImportDefs = topLevelImportDefsBuilder.result()
       val generatedMethods = methodsBuilder.result()
 
       val memberExports = genMemberExports(sym)
@@ -793,7 +811,7 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
                 methods = forwarders,
                 jsConstructor = None,
                 jsMethodProps = Nil,
-                jsNativeMembers = Nil,
+                topLevelImportDefs = Nil,
                 witTypeDef = None,
                 witNativeMembers = Nil,
                 topLevelExportDefs = Nil
@@ -825,13 +843,7 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
         else ClassKind.Class
       }
 
-      // if (cd.symbol.isSubClass(WitVariantClass)) {
-      //   println(s"${cd.symbol}")
-      //   if (cd.symbol.nameString.contains("Test$NumValue")) {
-      //     allMethods.foreach(println)
-      //   }
-      // }
-
+      val wasmExportDefs = wasmExportDefsBuilder.result()
       js.ClassDef(
           classIdent,
           originalName,
@@ -845,11 +857,11 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
           allMethods,
           jsConstructor = None,
           memberExports,
-          jsNativeMembers,
+          topLevelImportDefs,
           witTypeDef = genWitTypeDef(sym),
           witAliases = genWitAliasDefs(sym),
           witNativeMembers = witNativeMembersBuilder.result(),
-          topLevelExportDefs ++ witExportDefsBuilder.result())(
+          topLevelExportDefs ::: wasmExportDefs ::: witExportDefsBuilder.result())(
           optimizerHints)
     }
 
@@ -981,7 +993,7 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
           generatedMethods.toList,
           Some(generatedCtor),
           jsMethodProps,
-          jsNativeMembers = Nil,
+          topLevelImportDefs = Nil,
           witTypeDef = None,
           witAliases = Nil,
           witNativeMembers = Nil,
@@ -1021,8 +1033,8 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
           jsFieldDefs += fdef
       }
 
-      assert(origJsClass.jsNativeMembers.isEmpty,
-          "Found JS native members in anonymous JS class at " + pos)
+      assert(origJsClass.topLevelImportDefs.isEmpty,
+          "Found top-level imports in anonymous JS class at " + pos)
 
       assert(origJsClass.topLevelExportDefs.isEmpty,
           "Found top-level exports in anonymous JS class at " + pos)
@@ -1035,7 +1047,7 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
             ClassKind.AbstractJSType, None, Some(parent), interfaces = Nil,
             jsSuperClass = None, jsNativeLoadSpec = None, fields = Nil,
             methods = origJsClass.methods, jsConstructor = None, jsMethodProps = Nil,
-            jsNativeMembers = Nil, witTypeDef = None, witNativeMembers = Nil,
+            topLevelImportDefs = Nil, witTypeDef = None, witNativeMembers = Nil,
             topLevelExportDefs = Nil)(
             origJsClass.optimizerHints)
       }
@@ -1358,7 +1370,8 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
 
         m.isDeferred || m.isConstructor || m.hasAccessBoundary ||
           isOfJLObject ||
-          m.hasAnnotation(JSNativeAnnotation) || isDefaultParamOfJSNativeDef // #4557
+          m.hasAnnotation(JSNativeAnnotation) || isDefaultParamOfJSNativeDef || // #4557
+          m.hasAnnotation(WasmImportAnnotation)
       }
 
       val forwarders = for {
@@ -2335,6 +2348,54 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
       js.JSNativeMemberDef(flags, methodName, jsNativeLoadSpec)
     }
 
+    def genWasmImportedMethodDef(tree: DefDef): js.WasmImportedMethodDef = {
+      implicit val pos = tree.pos
+
+      val sym = tree.symbol
+      val annot = sym.getAnnotation(WasmImportAnnotation).get
+      val moduleName = annot.stringArg(0).get
+      val functionName = annot.stringArg(1).get
+
+      withNewLocalNameScope {
+        withPerMethodBodyState(sym) {
+          val vparamss = tree.vparamss
+          val params = if (vparamss.isEmpty) Nil else vparamss.head
+          js.WasmImportedMethodDef(
+              js.MemberFlags.empty.withNamespace(js.MemberNamespace.PublicStatic),
+              encodeMethodSym(sym),
+              params.map(param => genParamDef(param.symbol)),
+              toIRType(sym.tpe.resultType),
+              moduleName,
+              functionName)
+        }
+      }
+    }
+
+    def genWasmExportedMethodForwarder(tree: DefDef,
+        targetMethod: js.MethodDef): js.MethodDef = {
+      implicit val pos = tree.pos
+
+      val sym = tree.symbol
+      withNewLocalNameScope {
+        withPerMethodBodyState(sym) {
+          val methodName = targetMethod.name.name
+          val resultType = targetMethod.resultType
+          val vparamss = tree.vparamss
+          val params = (if (vparamss.isEmpty) Nil else vparamss.head)
+            .map(p => genParamDef(p.symbol))
+
+          val args = params.map(p => js.VarRef(p.name.name)(p.ptpe)(p.pos))
+          val body = js.Apply(js.ApplyFlags.empty, genLoadModule(sym.owner),
+              js.MethodIdent(methodName), args)(resultType)
+
+          js.MethodDef(
+              js.MemberFlags.empty.withNamespace(js.MemberNamespace.PublicStatic),
+              js.MethodIdent(methodName), originalNameOfMethod(sym), params,
+              resultType, Some(body))(OptimizerHints.empty, Unversioned)
+        }
+      }
+    }
+
     /** Generates the MethodDef of a (non-constructor) method
      *
      *  Most normal methods are emitted straightforwardly. If the result
@@ -2589,8 +2650,20 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
               if (isStat) jstpe.VoidType
               else toIRType(tree.tpe)
 
-            js.If(genExpr(cond), genStatOrExpr(thenp, isStat),
+            val result = js.If(genExpr(cond), genStatOrExpr(thenp, isStat),
                 genStatOrExpr(elsep, isStat))(tpe)
+
+            /* Rewrite `if (cond) 1 else 0` to `boolToInt(cond)`.
+             * The optimizer also performs that optimization. But if do it now,
+             * there are more places where the optimizer can identify that a
+             * method body can be inlined without bindings.
+             */
+            result match {
+              case js.If(genCond, js.IntLiteral(1), js.IntLiteral(0)) =>
+                js.UnaryOp(js.UnaryOp.BoolToInt, genCond)
+              case _ =>
+                result
+            }
           }
 
           if (isStat && currentMethodSym.isClassConstructor) {
@@ -3674,6 +3747,8 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
           sym.hasAnnotation(WitResourceStaticMethodAnnotation) ||
           sym.hasAnnotation(WitResourceConstructorAnnotation)) {
         genWitNativeMemberCall(sym, tree, None, isStat)
+      } else if (sym.hasAnnotation(WasmImportAnnotation)) {
+        genWasmImportedMethodCall(tree)
       } else if (compileAsStaticMethod(sym)) {
         if (sym.isMixinConstructor) {
           /* Do not emit a call to the $init$ method of JS traits.
@@ -4267,10 +4342,8 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
           enclosingLabelDefInfos :=
             enclosingLabelDefInfos.get + (nextCaseSym -> info)
         ) {
-          /* Eager optimization of jumps in tail position, following the shapes
-           * produced by scala until 2.12.8. 2.12.9 introduced flat patmat
-           * translation, which does not trigger those optimizations.
-           * These shapes are also often produced by the async transformation.
+          /* Eager optimization of jumps in tail position, which are often
+           * produced by the async transformation.
            */
           def genCaseBody(tree: Tree): js.Tree = {
             implicit val pos = tree.pos
@@ -4428,11 +4501,6 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
      *  The above rewrite is important for `genOptimizedMatchEndLabeled` below
      *  to be able to do its job, which in turn is important for the IR
      *  optimizer to perform a better analysis.
-     *
-     *  This whole thing is only necessary in Scala 2.12.9+, with the new flat
-     *  patmat ASTs. In previous versions, `returnCount` is always 0 because
-     *  all jumps to case labels are already caught upstream by `genCaseBody()`
-     *  inside `genTranslatedMatch()`.
      */
     private def genOptimizedCaseLabeled(label: LabelName,
         translatedBody: js.Tree, returnCount: Int)(
@@ -4593,7 +4661,9 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
         genSimpleOp(sym.owner.tpe :: sym.tpe.paramTypes, sym.tpe.resultType,
             receiver :: args, code)
       } else if (code == CONCAT) {
-        js.BinaryOp(js.BinaryOp.String_+, receiver, args.head)
+        js.BinaryOp(js.BinaryOp.String_+,
+            js.UnaryOp(js.UnaryOp.ToString, receiver),
+            js.UnaryOp(js.UnaryOp.ToString, args.head))
       } else if (isCoercion(code)) {
         adaptPrimitive(receiver, toIRType(sym.tpe.resultType))
       } else {
@@ -4941,7 +5011,12 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
         else makePrimitiveBox(lhs0, receiver.tpe)
       }
 
-      js.BinaryOp(js.BinaryOp.String_+, lhs, rhs)
+      def maybeConvertToString(arg: js.Tree): js.Tree =
+        if (arg.tpe == jstpe.StringType) arg
+        else js.UnaryOp(js.UnaryOp.ToString, arg)
+
+      js.BinaryOp(js.BinaryOp.String_+,
+          maybeConvertToString(lhs), maybeConvertToString(rhs))
     }
 
     /** Gen JS code for a call to `Any.##`.
@@ -5806,6 +5881,17 @@ abstract class GenJSCode[G <: Global with Singleton](val global: G)
       fromAny(boxedResult, enteringPhase(currentRun.posterasurePhase) {
         sym.tpe.resultType
       })
+    }
+
+    /** Gen IR for a call to a Wasm imported function. */
+    private def genWasmImportedMethodCall(tree: Apply): js.Tree = {
+      val sym = tree.symbol
+      val Apply(_, args0) = tree
+
+      implicit val pos = tree.pos
+
+      js.ApplyWasmImport(encodeClassName(sym.owner), encodeMethodSym(sym),
+          genActualArgs(sym, args0))(toIRType(sym.tpe.resultType))
     }
 
     private def genJSSuperCall(tree: Apply, isStat: Boolean): js.Tree = {
@@ -7701,6 +7787,19 @@ private object GenJSCode {
         m("isInstance", List(O), Z)        -> ThisBinaryOp(binop.Class_isInstance),
         m("isAssignableFrom", List(CC), Z) -> ThisBinaryOp(binop.Class_isAssignableFrom, checkNulls = true),
         m("cast", List(O), O)              -> ThisBinaryOp(binop.Class_cast)
+      ),
+      ClassName("java.lang.Math$") -> Map(
+        // Unary operators
+        m("abs", List(F), F)   -> ArgUnaryOp(unop.Float_abs),
+        m("abs", List(D), D)   -> ArgUnaryOp(unop.Double_abs),
+        m("floor", List(D), D) -> ArgUnaryOp(unop.Double_floor),
+        m("ceil", List(D), D)  -> ArgUnaryOp(unop.Double_ceil),
+        m("sqrt", List(D), D)  -> ArgUnaryOp(unop.Double_sqrt),
+        // Binary operators
+        m("min", List(F, F), F) -> ArgBinaryOp(binop.Float_min),
+        m("max", List(F, F), F) -> ArgBinaryOp(binop.Float_max),
+        m("min", List(D, D), D) -> ArgBinaryOp(binop.Double_min),
+        m("max", List(D, D), D) -> ArgBinaryOp(binop.Double_max)
       ),
       ClassName("java.lang.System$") -> Map(
         m("identityHashCode", List(O), I) -> ArgUnaryOp(unop.IdentityHashCode)

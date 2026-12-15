@@ -1060,6 +1060,8 @@ private[emitter] final class ClassEmitter(sjsGen: SJSGen) {
         case _: WitExportDef =>
           // ignore wasm component export def in JS backend
           WithGlobals(Nil)
+        case e: TopLevelWasmMethodExportDef =>
+          throw new AssertionError(s"Unexpected Wasm export in JS backend at $pos:\n$e")
       }
     }
 

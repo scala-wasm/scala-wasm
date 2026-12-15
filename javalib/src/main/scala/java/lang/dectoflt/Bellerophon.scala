@@ -238,8 +238,17 @@ private[lang] object Bellerophon {
       }
     }
 
-    if (e < 0) loop(f, BigInteger.TEN.pow(-e), 0)
-    else loop(f.multiply(BigInteger.TEN.pow(e)), BigInteger.ONE, 0)
+    if (e < 0) {
+      if (e < -350 - f.bitLength()) // 350 > 308, the largest decimal exponent of a Double
+        fmt.fromFloat32(0.0f) // avoid "DoS" when f cannot possibly save a very small exponent
+      else
+        loop(f, BigInteger.TEN.pow(-e), 0)
+    } else {
+      if (e > 350 + f.bitLength())
+        fmt.fromFloat32(Float.PositiveInfinity) // avoid "DoS" for very large exponent
+      else
+        loop(f.multiply(BigInteger.TEN.pow(e)), BigInteger.ONE, 0)
+    }
   }
 
   /** Given an exact floating point number f * 10^e and

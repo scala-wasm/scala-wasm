@@ -188,7 +188,7 @@ final class IncOptimizer private[optimizer] (config: CommonPhaseConfig, collOps:
       newMethods,
       interface.optimizedJSConstructorDef(),
       interface.optimizedExportedMembers(),
-      linkedClass.jsNativeMembers,
+      linkedClass.topLevelImportDefs,
       linkedClass.witTypeDef,
       linkedClass.witAliases,
       linkedClass.witNativeMembers,
@@ -956,6 +956,8 @@ final class IncOptimizer private[optimizer] (config: CommonPhaseConfig, collOps:
           getterDependenciesBuilder += ((className, methodName))
           true
 
+        case NewArray(_, IntLiteral(length)) =>
+          length >= 0
         case ArrayValue(_, elems) =>
           elems.forall(isTriviallySideEffectFree(_))
 
@@ -1561,7 +1563,9 @@ final class IncOptimizer private[optimizer] (config: CommonPhaseConfig, collOps:
 
       val clazz = linkedClass.jsNativeLoadSpec.flatMap(maybeImport(_))
       val nativeMembers = for {
-        member <- linkedClass.jsNativeMembers
+        member <- linkedClass.topLevelImportDefs.collect {
+          case jsMember: JSNativeMemberDef => jsMember
+        }
         jsImport <- maybeImport(member.jsNativeLoadSpec)
       } yield {
         member.name.name -> jsImport

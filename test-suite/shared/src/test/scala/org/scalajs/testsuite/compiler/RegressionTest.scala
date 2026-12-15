@@ -14,6 +14,8 @@ package org.scalajs.testsuite.compiler
 
 import scala.annotation.{switch, tailrec}
 
+import scala.collection.mutable
+
 import org.junit.Test
 import org.junit.Assert._
 import org.junit.Assume._
@@ -920,18 +922,13 @@ class RegressionTest {
 
   @Test
   def inferConstableOrConstantDesc_Issue4545(): Unit = {
-    /* Depending on the JDK version used to compile this test, the types
-     * inferred for the arrays will change. On JDK 12+, they will involve
-     * Constable and/or ConstantDesc.
-     */
-
-    // On JDK 12+, both Constable and ConstantDesc
+    // Both Constable and ConstantDesc
     val b = Array("foo", java.lang.Integer.valueOf(5))
     assertEquals(2, b.length)
     assertEquals("foo", b(0))
     assertEquals(5, b(1))
 
-    // On JDK 15+, both Constable but Boolean is not a ConstantDesc
+    // Both Constable but Boolean is not a ConstantDesc
     val a = Array("foo", java.lang.Boolean.TRUE)
     assertEquals(2, a.length)
     assertEquals("foo", a(0))
@@ -1003,6 +1000,78 @@ class RegressionTest {
     val task: Runnable = () => box.x = 6 // SAM for Runnable
     escapeAndCall(task)
     assertEquals(6, box.x)
+  }
+
+  @Test
+  def testKeepToStringSideEffects(): Unit = {
+    val obj = new SideEffectingToString()
+    assertEquals(0, obj.counter)
+    assertEquals("a1b2", "a" + obj + "b" + obj)
+    assertEquals(2, obj.counter)
+    "c" + obj + "d" + obj // must keep side effects
+    assertEquals(4, obj.counter)
+  }
+
+  @Test
+  def testToStringEvalOrder(): Unit = {
+    assumeFalse("the JVM does not guarantee the same evaluation order", executingInJVM)
+
+    // Preserve exact evaluation order
+    val effects = mutable.ListBuffer.empty[String]
+
+    class AddEffectInToString(effect: String) {
+      override def toString(): String = {
+        effects += effect
+        effect
+      }
+    }
+
+    val obj2 = new AddEffectInToString("obj2")
+    val obj3 = new AddEffectInToString("obj3")
+
+    def bar(): Boolean = {
+      effects += "bar"
+      true
+    }
+
+    // Make sure the call site cannot be considered a JS expression tree
+    @inline def forceNonExpression(): Unit = {
+      var i = 1
+      while (i < 2) {
+        effects += i.toString()
+        i += 1
+      }
+    }
+
+    assertEquals("5trueobj3fooobj2", {
+      effects += "before"
+      "" + {
+        effects += "one"
+        forceNonExpression()
+        5
+      } + bar() + obj3 + "foo" + {
+        effects += "before obj2"
+        forceNonExpression()
+        obj2
+      }
+    })
+
+    assertArrayEquals(
+        Array[AnyRef]("before", "one", "1", "bar", "obj3", "before obj2", "1", "obj2"),
+        effects.toArray[AnyRef])
+  }
+
+  @Test
+  def testKeepIsInstanceOfReceiverSideEffects_Issue5436(): Unit = {
+    var called = false
+    @noinline
+    def get() = {
+      called = true
+      new Object
+    }
+
+    assertFalse(get().isInstanceOf[NeverInstantiated])
+    assertTrue(called)
   }
 
 }
@@ -1113,6 +1182,15 @@ object RegressionTest {
     }
   }
 
+  class SideEffectingToString {
+    var counter: Int = 0
+
+    override def toString(): String = {
+      counter += 1
+      counter.toString()
+    }
+  }
+
   /* The objects and classes here intentionally have names that differ only in
    * case, and are intentionally defined in a specific order. This is required
    * to properly test the fix for #4148 (static forwarders can overwrite
@@ -1138,4 +1216,6 @@ object RegressionTest {
   object staticForwardersAvoidanceObjectAfterClass {
     def checkValue: Int = 4
   }
+
+  class NeverInstantiated
 }

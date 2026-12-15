@@ -48,7 +48,7 @@ final class LinkedClass(
     val methods: List[MethodDef],
     val jsConstructorDef: Option[JSConstructorDef],
     val exportedMembers: List[JSMethodPropDef],
-    val jsNativeMembers: List[JSNativeMemberDef],
+    val topLevelImportDefs: List[TopLevelImportDef],
     val witTypeDef: Option[WitTypeDef],
     val witAliases: List[WitAliasDef],
     val witNativeMembers: List[WitNativeMemberDef],

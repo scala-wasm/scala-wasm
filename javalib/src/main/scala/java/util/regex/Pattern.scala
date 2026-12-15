@@ -18,7 +18,7 @@ import java.util.ScalaOps._
 
 import scala.scalajs.LinkingInfo
 import scala.scalajs.LinkingInfo.moduleKind
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmModule, WasmComponent}
 
 import PatternCompiler.Support._
 
@@ -141,7 +141,7 @@ final class Pattern private[regex] (
 
   private[regex] def getIndices(lastMatch: engine.ExecResult,
       forMatches: Boolean): engine.IndicesArray = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    LinkingInfo.linkTimeIf(moduleKind == WasmModule || moduleKind == WasmComponent) {
       val indices = engine.getIndices(lastMatch)
       if (indices == null)
         throw new AssertionError("Unreachable; WasmEngine always supports and produces indices")

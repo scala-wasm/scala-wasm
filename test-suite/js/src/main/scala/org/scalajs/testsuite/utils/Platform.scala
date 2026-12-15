@@ -14,7 +14,7 @@ package org.scalajs.testsuite.utils
 
 import scala.scalajs.js
 import scala.scalajs.LinkingInfo.{ESVersion, linkTimeIf, moduleKind}
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmModule, WasmComponent}
 
 import org.scalajs.testsuite.utils.{BuildInfo => ScalaJSBuildInfo}
 
@@ -103,10 +103,20 @@ object Platform {
   def isNoModule: Boolean = BuildInfo.isNoModule
   def isESModule: Boolean = BuildInfo.isESModule
   def isCommonJSModule: Boolean = BuildInfo.isCommonJSModule
-  def isMinimalWasmModule: Boolean = BuildInfo.isMinimalWasmModule
   def isWasmComponent: Boolean = BuildInfo.isWasmComponent
 
-  def executingInPureWebAssembly: Boolean = isMinimalWasmModule || isWasmComponent
+  def executingInPureWebAssembly: Boolean = isWasmModule || isWasmComponent
+  def isWasmModule: Boolean = BuildInfo.isWasmModule
+
+  def hasWasmCustomDescriptors: Boolean = BuildInfo.hasWasmCustomDescriptors
+
+  /** Does the target support `@JSExport` and the setup of JS prototype chains
+   *  on Scala classes?
+   *
+   *  This is true on JS, or on Wasm with the Custom Descriptors proposal.
+   */
+  def hasJSExportsAndJSPrototypes: Boolean =
+    !executingInWebAssembly || hasWasmCustomDescriptors
 
   /** Runs the specified piece of code in the global context.
    *

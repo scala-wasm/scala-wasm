@@ -33,8 +33,8 @@ import org.scalajs.ir.Trees.{JSGlobalRef, JSNativeLoadSpec}
  *  @author Tobias Schlatter
  */
 abstract class PrepJSInterop[G <: Global with Singleton](val global: G)
-    extends plugins.PluginComponent with PrepJSExports[G] with transform.Transform
-    with CompatComponent {
+    extends plugins.PluginComponent with PrepJSExports[G] with PrepWasmInterop[G]
+    with transform.Transform with CompatComponent {
 
   import PrepJSInterop._
 
@@ -166,6 +166,8 @@ abstract class PrepJSInterop[G <: Global with Singleton](val global: G)
         checkJSNativeDefinition(tree.pos, sym)
       else
         checkJSNativeSpecificAnnotsOnNonJSNative(tree)
+
+      checkWasmInteropAnnotations(tree, shouldCheckLiterals)
 
       checkJSCallingConventionAnnots(sym)
 
@@ -429,8 +431,8 @@ abstract class PrepJSInterop[G <: Global with Singleton](val global: G)
                   |microtask vs. macrotask execution contexts.
                   |
                   |If you do not care about macrotask fairness, you can silence this warning by:
-                  |- Adding @nowarn("cat=other") (Scala >= 2.13.x only)
-                  |- Setting the -P:scalajs:nowarnGlobalExecutionContext compiler option (Scala < 3.x.y only)
+                  |- Adding @nowarn("cat=other") (Scala 2 only)
+                  |- Setting the -P:scalajs:nowarnGlobalExecutionContext compiler option (Scala 2 only)
                   |- Using scala.scalajs.concurrent.JSExecutionContext.queue
                   |  (the implementation of ExecutionContext.global in Scala.js) directly.
                   |

@@ -18,7 +18,8 @@ import org.scalajs.ir.Types._
 import org.scalajs.ir.WellKnownNames._
 
 import org.scalajs.linker.backend.webassembly.Identitities._
-import org.scalajs.ir.Trees.WitFunctionName
+
+import SpecialNames._
 
 /** Manages generation of non-local IDs.
  *
@@ -26,7 +27,13 @@ import org.scalajs.ir.Trees.WitFunctionName
  */
 object VarGen {
 
+  object genMemoryID {
+    case object memory extends MemoryID
+  }
+
   object genGlobalID {
+    case object stackPointer extends GlobalID
+    case object savedStackPointer extends GlobalID
     final case class forModuleInstance(className: ClassName) extends GlobalID
     final case class forModuleInitFlag(className: ClassName) extends GlobalID
     final case class forJSClassValue(className: ClassName) extends GlobalID
@@ -49,26 +56,15 @@ object VarGen {
      */
     final case class forArrayVTable(baseTypeRef: NonArrayTypeRef) extends GlobalID
 
+    final case class forJSPrototype(className: ClassName) extends GlobalID
+
     final case class forStaticField(fieldName: FieldName) extends GlobalID
 
-    final case class forStringLiteral(str: String) extends GlobalID
-
-    case object bZeroChar extends GlobalID
-    case object bZeroLong extends GlobalID
     case object lastIDHashCode extends GlobalID
 
-    // Wasm-only, without JS interop
+    // No-JS Wasm only
     case object stringLiteralCache extends GlobalID
-    case object bZeroBoolean extends GlobalID
-    case object bZeroInteger extends GlobalID
-    case object bZeroFloat extends GlobalID
-    case object bZeroDouble extends GlobalID
-    case object emptyStringArray extends GlobalID
-    case object thrownException extends GlobalID
-    case object isThrowing extends GlobalID
-    // component model
-    case object stackPointer extends GlobalID
-    case object savedStackPointer extends GlobalID
+    case object emptyString extends GlobalID
 
     /** A `GlobalID` for a JS helper global.
      *
@@ -80,10 +76,18 @@ object VarGen {
     case object bFalse extends JSHelperGlobalID
     case object bTrue extends JSHelperGlobalID
     case object idHashCodeMap extends JSHelperGlobalID
-
   }
 
   object genFunctionID {
+    final case class forComponentFunction(module: String,
+        name: org.scalajs.ir.Trees.WitFunctionName)
+        extends FunctionID
+
+    case object malloc extends FunctionID
+    case object realloc extends FunctionID
+    case object cabiLoadString extends FunctionID
+    case object cabiStoreString extends FunctionID
+
     final case class forMethod(namespace: MemberNamespace,
         className: ClassName, methodName: MethodName)
         extends FunctionID
@@ -94,6 +98,15 @@ object VarGen {
     final case class forTopLevelExportSetter(exportedName: String) extends FunctionID
     final case class forPrivateJSFieldGetter(fieldName: FieldName) extends FunctionID
     final case class forPrivateJSFieldSetter(fieldName: FieldName) extends FunctionID
+
+    final case class forExportedMethod(className: ClassName, exportedName: String)
+        extends FunctionID
+
+    final case class forExportedPropGetter(className: ClassName, exportedName: String)
+        extends FunctionID
+
+    final case class forExportedPropSetter(className: ClassName, exportedName: String)
+        extends FunctionID
 
     final case class loadModule(className: ClassName) extends FunctionID
     final case class newDefault(className: ClassName) extends FunctionID
@@ -126,28 +139,9 @@ object VarGen {
 
     case object start extends FunctionID
 
-    final case class forComponentFunction(module: String,
-        name: WitFunctionName)
-        extends FunctionID
-
-    case object f32Fmod extends FunctionID
-    case object f64Fmod extends FunctionID
-    case object itoa extends FunctionID
-    case object ltoa extends FunctionID
+    // No-JS Wasm only
     case object hijackedValueToString extends FunctionID
     case object stringLiteral extends FunctionID
-
-    case object malloc extends FunctionID
-    case object realloc extends FunctionID
-    // CanonicalABI
-    case object cabiLoadString extends FunctionID
-    case object cabiStoreString extends FunctionID
-    // print
-    case object wasiCliGetStdout extends FunctionID
-    case object blockingWriteAndFlush extends FunctionID
-    case object dropOutputStream extends FunctionID
-    case object printlnInt extends FunctionID
-    case object dumpMemory extends FunctionID
 
     // JS helpers
 
@@ -176,8 +170,8 @@ object VarGen {
     case object bIFallback extends JSHelperFunctionID
     case object uIFallback extends JSHelperFunctionID
 
-    case object jsValueToString extends JSHelperFunctionID // for actual toString() call
-    case object jsValueToStringForConcat extends JSHelperFunctionID
+    case object jsValueToStringCall extends JSHelperFunctionID
+    case object jsValueToString extends JSHelperFunctionID
     case object booleanToString extends JSHelperFunctionID
     case object intToString extends JSHelperFunctionID
     case object longToString extends JSHelperFunctionID
@@ -229,8 +223,11 @@ object VarGen {
     case object getComponentType extends FunctionID
     case object getSuperClass extends FunctionID
     case object newArray extends FunctionID
+    case object doubleIsFloat extends FunctionID
     case object anyGetClass extends FunctionID
     case object anyGetClassName extends FunctionID
+    case object intGetTypeData extends FunctionID
+    case object doubleGetTypeData extends FunctionID
     case object anyGetTypeData extends FunctionID
     case object identityHashCode extends FunctionID
     case object searchReflectiveProxy extends FunctionID
@@ -264,44 +261,28 @@ object VarGen {
       case object equals extends JSHelperFunctionID
     }
 
-    // Wasm-only, without JS interop
+    // No-JS Wasm only
     object wasmString {
-      // case object stringFromCharCode extends FunctionID
       case object stringConcat extends FunctionID
       case object stringEquals extends FunctionID
 
-      /** Mutate the given `ref $wasmString` to have all concatenated characters in the `chars` field.
-       *
-       *  This function traverses the chain of concatenated strings (linked via `left'),
-       *  copies the characters from each part into a reassigned i16 array.
-       *  This mutates the `chars' field of the given string to the newly created i16Array,
-       *  and also mutates `left' to null.
-       */
+      /** Mutate the given `wasmString` ref to contain all concatenated characters. */
       case object collapseString extends FunctionID
 
-      /** Returns a full character array of the concatenated strings (by calling `collapseString`) */
+      /** Returns a full character array of the concatenated strings. */
       case object getWholeChars extends FunctionID
 
-      /** Returns a charCode at the given index (calling `collapseString`) */
+      /** Returns a charCode at the given index. */
       case object charCodeAt extends FunctionID
     }
 
-    case object scalaValueType extends FunctionID
-
-    // Wasm essentials
-
-    object wasmEssentials {
-      // Extend JSHelperFunctionID although these have nothing to do with JS
-      object scalajsCom {
-        case object send extends JSHelperFunctionID
-        case object init extends JSHelperFunctionID
-      }
-
-      case object handleMessage extends FunctionID
-    }
+    // No-JS Wasm only
+    final case class arrayToWasmArray(baseRef: PrimRef) extends FunctionID
+    final case class wasmArrayToArray(baseRef: PrimRef) extends FunctionID
   }
 
   object genFieldID {
+    case object handle extends FieldID
     final case class forClassInstanceField(name: FieldName) extends FieldID
     final case class forMethodTableEntry(methodName: MethodName) extends FieldID
     final case class captureParam(i: Int) extends FieldID
@@ -309,7 +290,14 @@ object VarGen {
     object objStruct {
       case object vtable extends FieldID
       case object arrayUnderlying extends FieldID
-      case object idHashCode extends FieldID // pure Wasm
+
+      /** The cached identity hash code of objects (no-JS Wasm only).
+       *
+       *  The `identityHashCode` allocates a new value by incrementing the
+       *  global `lastIDHashCode`, then stores it in this field if it's not set.
+       *  Later calls read the cached value from this field.
+       */
+      case object idHashCode extends FieldID
     }
 
     object reflectiveProxy {
@@ -320,6 +308,9 @@ object VarGen {
     /** Fields of the typeData structs. */
     object typeData {
 
+      /** The JS prototype, only with custom descriptors. */
+      case object jsPrototype extends FieldID
+
       /** The name as nullable string (`externref`).
        *
        *  For primitives and classes, it is initialized with a string constant
@@ -327,6 +318,10 @@ object VarGen {
        *
        *  For arrays, it is left `null`, and later computed from the `name` of
        *  their component type by the `typeDataName` helper.
+       *
+       *  In Wasm-without-JS, `name` is a nullable `wasmString` cache initialized by
+       *  `typeDataName` from the fields (`nameOffset`, `nameSize`, and
+       *  `nameStringIndex`), or from the component type for arrays.
        *
        *  The contents of this value is specified by `java.lang.Class.getName()`. In particular, for
        *  array types, it obeys the following rules:
@@ -422,17 +417,13 @@ object VarGen {
        */
       case object reflectiveProxies extends FieldID
 
-      /** The name data as the 3 arguments to `stringLiteral` (only without JS interop).
-       *
-       *  It is only meaningful for primitives and for classes. For array types, they are all 0, as
-       *  array types compute their `name` from the `name` of their component type.
+      /* The name data as the 3 arguments to `stringLiteral` in no-JS Wasm.
+       * In Wasm-without-JS, `typeDataName` uses these fields to initialize `name`
+       * for non-array types. Arrays derive their name from their component type.
        */
+
       case object nameOffset extends FieldID
-
-      /** See `nameOffset`. */
       case object nameSize extends FieldID
-
-      /** See `nameOffset`. */
       case object nameStringIndex extends FieldID
     }
 
@@ -444,6 +435,9 @@ object VarGen {
     /** The magic `data` field of type `(ref typeData)`, injected into `jl.Class`. */
     case object classData extends FieldID
 
+    /** The magic `value` field of box classes. */
+    case object boxValue extends FieldID
+
     object typedClosure {
 
       /** The `data` field of a typed closure struct. */
@@ -453,39 +447,12 @@ object VarGen {
       case object fun extends FieldID
     }
 
-    // Wasm-only, without JS interop
+    // No-JS Wasm only
     object wasmString {
-
-      /** Internal i16Array storage for the characters of the string.
-       *
-       *  For concatenation optimizations, this array may initially contain
-       *  the characters of the *right* segment of a concatenated string.
-       *  And the left segments of the concatenated string are stored in the `left' field.
-       *  The full sequence of characters from all segments is only stored here when
-       *  we call the `wasmString.collapseString' operation, which collects all the characters.
-       *  For string literals or after collapsing, this will hold the full string.
-       */
       case object chars extends FieldID
-
-      /** The total number of characters.
-       *
-       *  This number is the sum of the direct characters of this string in `chars'
-       *  and those in the preceding strings linked by `left'.
-       */
       case object length extends FieldID
-
-      /** Link to the left string `A` in a concatenation of `A + B`.
-       *
-       *  This allows to defer the full character array allocation,
-       *  for concatenating strings.
-       *  Initially, only the characters of the right operand (`B`) are stored in S's `chars',
-       *  and the left operand is stored in this property as a reference.
-       */
       case object left extends FieldID
     }
-
-    /** Resource handle for Component Model resource type. */
-    case object handle extends FieldID
   }
 
   object genTypeID {
@@ -493,7 +460,6 @@ object VarGen {
     final case class captureData(index: Int) extends TypeID
     final case class forVTable(className: ClassName) extends TypeID
     final case class forITable(className: ClassName) extends TypeID
-    final case class forFunction(index: Int) extends TypeID
     final case class forTableFunctionType(methodName: MethodName) extends TypeID
     final case class forClosureFunType(closureType: ClosureType) extends TypeID
     final case class forClosureType(closureType: ClosureType) extends TypeID
@@ -501,9 +467,19 @@ object VarGen {
     val ObjectStruct = forClass(ObjectClass)
     val ClassStruct = forClass(ClassClass)
     val ThrowableStruct = forClass(ThrowableClass)
-    val JSExceptionStruct = forClass(SpecialNames.JSExceptionClass)
+    val JSExceptionStruct = forClass(JSExceptionClass)
+
+    // Box classes, only used when part of WasmContext.hijackedClassesWithBoxes
+    val BooleanStruct = forClass(BoxedBooleanClass)
+    val CharStruct = forClass(BoxedCharacterClass)
+    val LongStruct = forClass(BoxedLongClass)
+    val DoubleStruct = forClass(BoxedDoubleClass)
+    val StringStruct = forClass(BoxedStringClass)
 
     val ObjectVTable: TypeID = forVTable(ObjectClass)
+
+    /** Unused supertype of jl.Object that acts as the type described by `typeData`. */
+    case object typeDataDescribed extends TypeID
 
     case object typeData extends TypeID
     case object reflectiveProxy extends TypeID
@@ -518,6 +494,17 @@ object VarGen {
     case object FloatArray extends TypeID
     case object DoubleArray extends TypeID
     case object ObjectArray extends TypeID
+
+    // The vtables of array types, used only with custom descriptors
+    case object BooleanArrayVTable extends TypeID
+    case object CharArrayVTable extends TypeID
+    case object ByteArrayVTable extends TypeID
+    case object ShortArrayVTable extends TypeID
+    case object IntArrayVTable extends TypeID
+    case object LongArrayVTable extends TypeID
+    case object FloatArrayVTable extends TypeID
+    case object DoubleArrayVTable extends TypeID
+    case object ObjectArrayVTable extends TypeID
 
     def forArrayClass(arrayTypeRef: ArrayTypeRef): TypeID = {
       if (arrayTypeRef.dimensions > 1) {
@@ -537,10 +524,26 @@ object VarGen {
       }
     }
 
+    def forArrayClassVTable(arrayTypeRef: ArrayTypeRef): TypeID = {
+      if (arrayTypeRef.dimensions > 1) {
+        ObjectArrayVTable
+      } else {
+        arrayTypeRef.base match {
+          case BooleanRef => BooleanArrayVTable
+          case CharRef    => CharArrayVTable
+          case ByteRef    => ByteArrayVTable
+          case ShortRef   => ShortArrayVTable
+          case IntRef     => IntArrayVTable
+          case LongRef    => LongArrayVTable
+          case FloatRef   => FloatArrayVTable
+          case DoubleRef  => DoubleArrayVTable
+          case _          => ObjectArrayVTable
+        }
+      }
+    }
+
     case object typeDataArray extends TypeID
     case object reflectiveProxies extends TypeID
-    case object undefined extends TypeID // Wasm-only, without JS interop
-    case object wasmString extends TypeID // Wasm-only, without JS interop
 
     // primitive array types, underlying the Array[T] classes
     case object i8Array extends TypeID
@@ -553,6 +556,9 @@ object VarGen {
 
     // for the array of cached string constants
     case object externrefArray extends TypeID
+
+    // No-JS Wasm only
+    case object wasmStringArray extends TypeID
 
     def underlyingOf(arrayTypeRef: ArrayTypeRef): TypeID = {
       if (arrayTypeRef.dimensions > 1) {
@@ -581,15 +587,12 @@ object VarGen {
   }
 
   object genDataID {
-    // target pure Wasm
+
+    // No-JS Wasm only
     case object string extends DataID
 
     /** Data segment for constant arrays whose elements take 2^log2ByteSize bytes. */
     final case class constantArrays(log2ByteSize: Int) extends DataID
   }
 
-  object genMemoryID {
-    // target pure Wasm
-    case object memory extends MemoryID
-  }
 }

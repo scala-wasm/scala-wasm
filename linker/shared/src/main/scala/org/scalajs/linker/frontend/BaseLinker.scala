@@ -97,7 +97,7 @@ final class BaseLinker(config: CommonPhaseConfig, checkIR: Boolean) {
         classDef <- classDefFuture
         syntheticMethods <- syntheticMethodsFuture
       } yield {
-        BaseLinker.linkClassDef(classDef, version, syntheticMethods, analysis)
+        BaseLinker.linkClassDef(classDef, version, syntheticMethods, analysis, config)
       }
     }
 
@@ -122,11 +122,14 @@ private[frontend] object BaseLinker {
 
   /** Takes a ClassDef and DCE infos to construct a stripped down LinkedClass. */
   private[frontend] def linkClassDef(classDef: ClassDef, version: Version,
-      syntheticMethodDefs: List[MethodDef],
-      analysis: Analysis): (LinkedClass, List[LinkedTopLevelExport]) = {
+      syntheticMethodDefs: List[MethodDef], analysis: Analysis,
+      config: CommonPhaseConfig): (LinkedClass, List[LinkedTopLevelExport]) = {
     import ir.Trees._
 
     val classInfo = analysis.classInfos(classDef.className)
+    val isWasmModule = config.coreSpec.moduleKind == ModuleKind.WasmModule
+    val isWasmComponent = config.coreSpec.moduleKind == ModuleKind.WasmComponent
+    val hasJSInterop = !isWasmModule && !isWasmComponent
 
     val fields = classDef.fields.filter {
       case field: FieldDef =>
@@ -159,18 +162,20 @@ private[frontend] object BaseLinker {
       .toList
 
     val jsConstructor =
-      if (classInfo.isAnySubclassInstantiated) classDef.jsConstructor
+      if (classInfo.isAnySubclassInstantiated && hasJSInterop) classDef.jsConstructor
       else None
 
     val jsMethodProps =
-      if (classInfo.isAnySubclassInstantiated) classDef.jsMethodProps
+      if (classInfo.isAnySubclassInstantiated && hasJSInterop) classDef.jsMethodProps
       else Nil
 
     if (classInfo.anyJSMemberNeedsDesugaring)
       desugaringRequirements = desugaringRequirements.addAnyExportedMember()
 
-    val jsNativeMembers = classDef.jsNativeMembers
-      .filter(m => classInfo.jsNativeMembersUsed.contains(m.name.name))
+    val topLevelImportDefs = classDef.topLevelImportDefs.filter {
+      case tli: JSNativeMemberDef     => classInfo.jsNativeMembersUsed.contains(tli.name.name)
+      case tli: WasmImportedMethodDef => classInfo.wasmImportedMembersUsed.contains(tli.name.name)
+    }
 
     val wasmwitNativeMembers = classDef.witNativeMembers
       .filter(m => classInfo.wasmwitNativeMembersUsed.contains(m.method.name))
@@ -193,7 +198,7 @@ private[frontend] object BaseLinker {
         allMethods,
         jsConstructor,
         jsMethodProps,
-        jsNativeMembers,
+        topLevelImportDefs,
         classDef.witTypeDef,
         classDef.witAliases,
         wasmwitNativeMembers,
@@ -214,6 +219,9 @@ private[frontend] object BaseLinker {
 
     val linkedTopLevelExports = for {
       topLevelExport <- classDef.topLevelExportDefs
+      if (topLevelExport.isWitExport && isWasmComponent) ||
+        (topLevelExport.isWasmExport && isWasmModule) ||
+        (!topLevelExport.isWasmExport && !topLevelExport.isWitExport && hasJSInterop)
     } yield {
       val infos = analysis.topLevelExportInfos(
           (ModuleID(topLevelExport.moduleID), topLevelExport.topLevelExportName))

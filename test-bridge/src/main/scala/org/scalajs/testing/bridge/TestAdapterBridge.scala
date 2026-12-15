@@ -19,22 +19,31 @@ import scala.util.Try
 
 import org.scalajs.testing.common._
 
+import scala.scalajs.LinkingInfo._
+
 import sbt.testing._
 
 private[bridge] object TestAdapterBridge {
+  private val rpc: RPCCore = {
+    linkTimeIf[RPCCore](moduleKind == ModuleKind.WasmModule) {
+      WasmRPC
+    } {
+      JSRPC
+    }
+  }
 
-  private[this] val mux = new RunMuxRPC(JSRPC)
+  private[this] val mux = new RunMuxRPC(rpc)
 
   def start(): Unit = {
     import JSEndpoints._
 
-    JSRPC.attach(detectFrameworks)(detectFrameworksFun)
-    JSRPC.attach(createControllerRunner)(createRunnerFun(isController = true))
-    JSRPC.attach(createWorkerRunner)(createRunnerFun(isController = false))
+    rpc.attach(detectFrameworks)(detectFrameworksFun)
+    rpc.attach(createControllerRunner)(createRunnerFun(isController = true))
+    rpc.attach(createWorkerRunner)(createRunnerFun(isController = false))
 
-    // Current Wasm Component Model ABI doesn't allow passing
-    // callback functions to another component.
-    JSRPC.startPollingIfWasmComponent()
+    linkTimeIf(moduleKind == ModuleKind.WasmComponent) {
+      JSRPC.startPollingIfWasmComponent()
+    }(())
   }
 
   private def detectFrameworksFun = { names: List[List[String]] =>

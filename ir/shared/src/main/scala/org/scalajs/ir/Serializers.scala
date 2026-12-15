@@ -390,6 +390,11 @@ object Serializers {
           writeApplyFlags(flags); writeName(className); writeMethodIdent(method); writeTrees(args)
           writeType(tree.tpe)
 
+        case ApplyWasmImport(className, method, args) =>
+          writeTagAndPos(TagApplyWasmImport)
+          writeName(className); writeMethodIdent(method); writeTrees(args)
+          writeType(tree.tpe)
+
         case ApplyDynamicImport(flags, className, method, args) =>
           writeTagAndPos(TagApplyDynamicImport)
           writeApplyFlags(flags); writeName(className); writeMethodIdent(method); writeTrees(args)
@@ -684,8 +689,8 @@ object Serializers {
       writeInt(witAliases.size)
       witAliases.foreach(writeWitAliasDef)
       writeMemberDefs(
-          fields ::: methods ::: jsConstructor.toList ::: jsMethodProps ::: jsNativeMembers
-          ::: witNativeMembers)
+          fields ::: methods ::: jsConstructor.toList ::: jsMethodProps ::: witNativeMembers,
+          topLevelImportDefs)
       writeTopLevelExportDefs(topLevelExportDefs)
       writeInt(OptimizerHints.toBits(optimizerHints))
     }
@@ -803,14 +808,7 @@ object Serializers {
           writeInt(length)
           bufferUnderlying.continue()
 
-        case JSNativeMemberDef(flags, name, jsNativeLoadSpec) =>
-          writeByte(TagJSNativeMemberDef)
-          writeInt(MemberFlags.toBits(flags))
-          writeMethodIdent(name)
-          writeJSNativeLoadSpec(Some(jsNativeLoadSpec))
-
-        case WitNativeMemberDef(flags, scope, name,
-                method, signature) =>
+        case WitNativeMemberDef(flags, scope, name, method, signature) =>
           writeByte(TagWitNativeMemberDef)
           writeInt(MemberFlags.toBits(flags))
           writeWitScope(scope)
@@ -820,9 +818,34 @@ object Serializers {
       }
     }
 
-    def writeMemberDefs(memberDefs: List[MemberDef]): Unit = {
-      buffer.writeInt(memberDefs.size)
-      memberDefs.foreach(writeMemberDef)
+    def writeTopLevelImportDef(topLevelImportDef: TopLevelImportDef): Unit = {
+      import buffer._
+      writePosition(topLevelImportDef.pos)
+
+      topLevelImportDef match {
+        case JSNativeMemberDef(flags, name, jsNativeLoadSpec) =>
+          writeByte(TagJSNativeMemberDef)
+          writeInt(MemberFlags.toBits(flags))
+          writeMethodIdent(name)
+          writeJSNativeLoadSpec(Some(jsNativeLoadSpec))
+
+        case WasmImportedMethodDef(flags, name, args, resultType, moduleName, functionName) =>
+          writeByte(TagWasmImportedMethodDef)
+          writeInt(MemberFlags.toBits(flags))
+          writeMethodIdent(name)
+          writeParamDefs(args)
+          writeType(resultType)
+          writeString(moduleName)
+          writeString(functionName)
+      }
+    }
+
+    def writeMemberDefs(memberDefs: List[MemberDef],
+        topLevelImportDefs: List[TopLevelImportDef]): Unit = {
+      // For historical reasons, member defs and top-level import defs are in the same list
+      buffer.writeInt(memberDefs.size + topLevelImportDefs.size)
+      memberDefs.foreach(writeMemberDef(_))
+      topLevelImportDefs.foreach(writeTopLevelImportDef(_))
     }
 
     def writeTopLevelExportDef(topLevelExportDef: TopLevelExportDef): Unit = {
@@ -851,6 +874,9 @@ object Serializers {
           writeWitFunctionName(name)
           writeMemberDef(methodDef)
           writeWITType(signature)
+        case TopLevelWasmMethodExportDef(moduleID, exportName, methodName) =>
+          writeByte(TagTopLevelWasmMethodExportDef)
+          writeString(moduleID); writeString(exportName); writeMethodName(methodName)
       }
     }
 
@@ -1552,6 +1578,9 @@ object Serializers {
         case TagApplyStatic =>
           ApplyStatic(readApplyFlags(), readClassName(), readMethodIdent(),
               readTrees())(readType())
+        case TagApplyWasmImport =>
+          ApplyWasmImport(readClassName(), readMethodIdent(), readTrees())(
+              readType())
         case TagApplyDynamicImport =>
           ApplyDynamicImport(readApplyFlags(), readClassName(),
               readMethodIdent(), readTrees())
@@ -1562,8 +1591,19 @@ object Serializers {
               readClassNames(), readMethodName(), readTypes(), readType())
           NewLambda(descriptor, readTree())(readType())
 
-        case TagUnaryOp  => UnaryOp(readByte(), readTree())
-        case TagBinaryOp => BinaryOp(readByte(), readTree(), readTree())
+        case TagUnaryOp => UnaryOp(readByte(), readTree())
+
+        case TagBinaryOp =>
+          val op = readByte()
+          val lhs = readTree()
+          val rhs = readTree()
+          if (op == BinaryOp.String_+ && hacks.useBelow(23)) {
+            val lhs1 = if (lhs.tpe == StringType) lhs else UnaryOp(UnaryOp.ToString, lhs)
+            val rhs1 = if (rhs.tpe == StringType) rhs else UnaryOp(UnaryOp.ToString, rhs)
+            BinaryOp(op, lhs1, rhs1)
+          } else {
+            BinaryOp(op, lhs, rhs)
+          }
 
         case TagArrayLength | TagGetClass | TagClone | TagIdentityHashCode |
             TagWrapAsThrowable | TagUnwrapFromThrowable | TagThrow =>
@@ -2003,25 +2043,28 @@ object Serializers {
         else List.fill(readInt())(readWitAliasDef())
       }
 
-      // Read member defs
+      /* Read member defs.
+       * For historical reasons, top-level import defs are in the same list.
+       */
       val fieldsBuilder = List.newBuilder[AnyFieldDef]
       val methodsBuilder = List.newBuilder[MethodDef]
       val jsConstructorBuilder = new OptionBuilder[JSConstructorDef]
       val jsMethodPropsBuilder = List.newBuilder[JSMethodPropDef]
-      val jsNativeMembersBuilder = List.newBuilder[JSNativeMemberDef]
+      val topLevelImportsBuilder = List.newBuilder[TopLevelImportDef]
       val witNativeMembersBuilder = List.newBuilder[WitNativeMemberDef]
 
       for (_ <- 0 until readInt()) {
         implicit val pos = readPosition()
         readByte() match {
-          case TagFieldDef           => fieldsBuilder += readFieldDef()
-          case TagJSFieldDef         => fieldsBuilder += readJSFieldDef()
-          case TagMethodDef          => methodsBuilder += readMethodDef(cls, kind)
-          case TagJSConstructorDef   => jsConstructorBuilder += readJSConstructorDef(kind)
-          case TagJSMethodDef        => jsMethodPropsBuilder += readJSMethodDef()
-          case TagJSPropertyDef      => jsMethodPropsBuilder += readJSPropertyDef()
-          case TagJSNativeMemberDef  => jsNativeMembersBuilder += readJSNativeMemberDef()
-          case TagWitNativeMemberDef => witNativeMembersBuilder += readWitNativeMemberDef()
+          case TagFieldDef              => fieldsBuilder += readFieldDef()
+          case TagJSFieldDef            => fieldsBuilder += readJSFieldDef()
+          case TagMethodDef             => methodsBuilder += readMethodDef(cls, kind)
+          case TagJSConstructorDef      => jsConstructorBuilder += readJSConstructorDef(kind)
+          case TagJSMethodDef           => jsMethodPropsBuilder += readJSMethodDef()
+          case TagJSPropertyDef         => jsMethodPropsBuilder += readJSPropertyDef()
+          case TagJSNativeMemberDef     => topLevelImportsBuilder += readJSNativeMemberDef()
+          case TagWasmImportedMethodDef => topLevelImportsBuilder += readWasmImportedMethodDef()
+          case TagWitNativeMemberDef    => witNativeMembersBuilder += readWitNativeMemberDef()
         }
       }
 
@@ -2053,12 +2096,12 @@ object Serializers {
         }
       }
 
-      val jsNativeMembers = jsNativeMembersBuilder.result()
+      val topLevelImportDefs = topLevelImportsBuilder.result()
       val witNativeMembers = witNativeMembersBuilder.result()
 
       val classDef = ClassDef(name, originalName, kind, jsClassCaptures, superClass, parents,
           jsSuperClass, jsNativeLoadSpec, fields, methods, jsConstructor,
-          jsMethodProps, jsNativeMembers, witTypeDef, witAliases, witNativeMembers,
+          jsMethodProps, topLevelImportDefs, witTypeDef, witAliases, witNativeMembers,
           topLevelExportDefs)(
           optimizerHints)
 
@@ -2434,7 +2477,7 @@ object Serializers {
           methods = List(newCtor), // throws away the old constructor and `apply` method
           jsConstructor,
           jsMethodProps,
-          jsNativeMembers,
+          topLevelImportDefs,
           witTypeDef,
           witAliases,
           witNativeMembers,
@@ -2643,6 +2686,17 @@ object Serializers {
       WitNativeMemberDef(flags, scope, name, methodIdent, signature)
     }
 
+    private def readWasmImportedMethodDef()(
+        implicit pos: Position): WasmImportedMethodDef = {
+      val flags = MemberFlags.fromBits(readInt())
+      val name = readMethodIdent()
+      val args = readParamDefs()
+      val resultType = readType()
+      val moduleName = readString()
+      val functionName = readString()
+      WasmImportedMethodDef(flags, name, args, resultType, moduleName, functionName)
+    }
+
     /* #4442 and #4601: Patch Labeled, If, Match and TryCatch nodes in
      * statement position to have type VoidType. These 4 nodes are the
      * control structures whose result type is explicitly specified (and
@@ -2742,6 +2796,9 @@ object Serializers {
 
           val signature = readWITFuncType()
           WitExportDef(scope, name, methodDef, signature)
+
+        case TagTopLevelWasmMethodExportDef =>
+          TopLevelWasmMethodExportDef(readModuleID(), readString(), readMethodName())
       }
     }
 

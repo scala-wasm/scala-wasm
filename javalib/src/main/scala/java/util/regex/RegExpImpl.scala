@@ -14,7 +14,7 @@ package java.util.regex
 
 import scala.scalajs.LinkingInfo
 import scala.scalajs.LinkingInfo.moduleKind
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmModule, WasmComponent}
 
 /** A wrapper class to select regex implementation across different platforms.
  *
@@ -53,7 +53,7 @@ private[java] object RegExpImpl {
   }
 
   val impl = LinkingInfo.linkTimeIf[RegExpImpl](
-      moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+      moduleKind == WasmModule || moduleKind == WasmComponent) {
     JavaRegExpImpl
   } {
     JSRegExpImpl

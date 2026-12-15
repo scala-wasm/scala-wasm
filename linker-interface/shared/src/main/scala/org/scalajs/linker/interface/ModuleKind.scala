@@ -23,12 +23,11 @@ object ModuleKind {
    *  whoever maintains the back-ends.
    */
   val All: List[ModuleKind] = List(
-    NoModule,
-    ESModule,
-    MinimalWasmModule,
-    WasmComponent,
-    CommonJSModule
-  )
+      NoModule,
+      ESModule,
+      CommonJSModule,
+      WasmModule,
+      WasmComponent)
 
   /** No module structure.
    *
@@ -45,9 +44,6 @@ object ModuleKind {
    */
   case object ESModule extends ModuleKind
 
-  /** A minimal Wasm module. */
-  case object MinimalWasmModule extends ModuleKind
-
   /** A Wasm Component in the Component Model. */
   case object WasmComponent extends ModuleKind
 
@@ -58,15 +54,39 @@ object ModuleKind {
    */
   case object CommonJSModule extends ModuleKind
 
+  /** A WebAssembly module with Wasm import/export interop.
+   *
+   *  The resulting module has no JS interop, but can be run in any Wasm
+   *  engine.
+   *
+   *  Since the Wasm module uses GC types, it cannot be used in multi-threaded
+   *  setups. This is likely to be enforced by the engines, for safety reasons.
+   *
+   *  <h2>Experimental support for testing</h2>
+   *
+   *  Through scalajs-js-envs v1.7.0, Scala.js provides experimental support
+   *  for testing `WasmModule`s using the regular testing infrastructure of
+   *  build tools. No special setup is required.
+   *
+   *  However, the contract between the produced `.wasm` file and the `JSEnv`
+   *  API is not yet set in stone. It is possible that a future version of
+   *  scalajs-js-envs will break the contract, requiring a matching update of
+   *  Scala.js core (to be precise, its scalajs-test-bridge artifact).
+   *
+   *  Unless you manually depend on newer versions of scalajs-js-envs, updates
+   *  should be transparent.
+   */
+  case object WasmModule extends ModuleKind
+
   private[interface] implicit object ModuleKindFingerprint extends Fingerprint[ModuleKind] {
 
     override def fingerprint(moduleKind: ModuleKind): String = {
       moduleKind match {
-        case NoModule          => "NoModule"
-        case ESModule          => "ESModule"
-        case MinimalWasmModule => "MinimalWasmModule"
-        case WasmComponent     => "WasmComponent"
-        case CommonJSModule    => "CommonJSModule"
+        case NoModule       => "NoModule"
+        case ESModule       => "ESModule"
+        case CommonJSModule => "CommonJSModule"
+        case WasmModule     => "WasmModule"
+        case WasmComponent  => "WasmComponent"
       }
     }
   }

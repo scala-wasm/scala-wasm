@@ -46,6 +46,7 @@ private[dectoflt] sealed trait FloatingPointFormat {
   /** Decompose the given floating-point value into a normalized mantissa and a power of 2. */
   def frexp(v: Repr): FloatingPoint
   def fromLong(v: Long): Repr
+  def fromFloat32(v: Float): Repr
   def reinterpretBits(v: BigInteger): Repr
   def toIEEE754(v: FloatingPoint): Repr
 }
@@ -103,6 +104,8 @@ private[dectoflt] object Binary32 extends FloatingPointFormat {
     ReprImpl(java.lang.Float.intBitsToFloat(v.intValue()))
 
   def fromLong(v: Long): Repr = ReprImpl(v.toFloat)
+
+  def fromFloat32(v: Float): Repr = ReprImpl(v)
 
   def toIEEE754(v: FloatingPoint): Repr = {
     val rounded = v.roundNormal(this)
@@ -175,6 +178,8 @@ private[dectoflt] object Binary64 extends FloatingPointFormat {
     ReprImpl(java.lang.Double.longBitsToDouble(v.longValue()))
 
   def fromLong(v: Long): Repr = ReprImpl(v.toDouble)
+
+  def fromFloat32(v: Float): Repr = ReprImpl(v.toDouble)
 
   def toIEEE754(v: FloatingPoint): Repr = {
     val rounded = v.roundNormal(this)

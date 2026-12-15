@@ -19,8 +19,8 @@ import scala.util.matching.Regex
 import Nullables._
 
 object ScalaJSVersions extends VersionChecks(
-      current = "1.22.1-wasm.7-SNAPSHOT",
-      binaryEmitted = "1.22+wasm"
+      current = "1.24.0-wasm.7-SNAPSHOT",
+      binaryEmitted = "1.23+wasm"
     ) {
   final val organization = "io.github.scala-wasm"
 }

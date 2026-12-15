@@ -19,21 +19,6 @@ import org.scalajs.ir.WellKnownNames._
 object SpecialNames {
   // Class names
 
-  /* Our back-end-specific box classes for the generic representation of
-   * `char` and `long`. These classes are not part of the classpath. They are
-   * generated automatically by `DerivedClasses`.
-   */
-  val CharBoxClass = BoxedCharacterClass.withSuffix("Box")
-  val LongBoxClass = BoxedLongClass.withSuffix("Box")
-
-  val BooleanBoxClass = BoxedBooleanClass.withSuffix("Box")
-  val IntegerBoxClass = BoxedIntegerClass.withSuffix("Box")
-  val DoubleBoxClass = BoxedDoubleClass.withSuffix("Box")
-  val BooleanBoxCtor = MethodName.constructor(List(BooleanRef))
-
-  val CharBoxCtor = MethodName.constructor(List(CharRef))
-  val LongBoxCtor = MethodName.constructor(List(LongRef))
-
   val JLNumberClass = ClassName("java.lang.Number")
 
   // js.JavaScriptException, for WrapAsThrowable and UnwrapFromThrowable
@@ -45,18 +30,10 @@ object SpecialNames {
   val WasmRuntimeClass =
     ClassName("org.scalajs.linker.runtime.WasmRuntime")
 
-  val JSRPCClass =
-    ClassName("org.scalajs.testing.bridge.JSRPC$")
-
-  val WasmScalajsComClass =
-    ClassName("org.scalajs.testing.bridge.ScalajsCom$")
-
   val RyuDoubleClass: ClassName =
     ClassName("org.scalajs.linker.runtime.RyuDouble")
 
   // Field names
-
-  val valueFieldSimpleName = SimpleFieldName("value")
 
   val exceptionFieldName = FieldName(JSExceptionClass, SimpleFieldName("exception"))
 
@@ -67,6 +44,7 @@ object SpecialNames {
   val IntArgConstructorName = MethodName.constructor(List(IntRef))
   val ThrowableArgConsructorName = MethodName.constructor(List(ClassRef(ThrowableClass)))
 
+  val toStringMethodName = MethodName("toString", Nil, ClassRef(BoxedStringClass))
   val hashCodeMethodName = MethodName("hashCode", Nil, IntRef)
 
   val fmodfMethodName = MethodName("fmodf", List(FloatRef, FloatRef), FloatRef)
@@ -77,7 +55,4 @@ object SpecialNames {
 
   /** A unique simple method name to map all method *signatures* into `MethodName`s. */
   val normalizedSimpleMethodName = SimpleMethodName("m")
-
-  val handleMessageMethodName =
-    MethodName("handleMessage0", List(ClassRef(BoxedStringClass)), VoidRef)
 }

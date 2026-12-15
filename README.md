@@ -41,7 +41,7 @@ cargo install wit-bindgen-scala --version 0.1.0-rc.1
 ### `test-suite`
 ```sh
 sbt:Scala.js> set Global/enableWasmEverywhere := true
-sbt:Scala.js> set scalaJSLinkerConfig in testSuite.v2_12 ~= (_.withModuleKind(ModuleKind.MinimalWasmModule))
+sbt:Scala.js> set scalaJSLinkerConfig in testSuite.v2_12 ~= (_.withModuleKind(ModuleKind.WasmModule))
 sbt:Scala.js> testSuite2_12/test
 ```
 

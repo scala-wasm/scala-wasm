@@ -47,8 +47,8 @@ object EmbeddedConstants {
   /** Imported modules for WTF-16 strings, which cannot use the JS string builtins. */
   final val WTF16StringConstantsModule = "wtf16Strings"
 
-  /** Module for the essential externs for testing without the component model, defined by hand in `LoaderContent`. */
-  final val EssentialExternsModule = "essentialExterns"
+  /** Imported modules with a magic getter that creates a fresh prototype for each entry. */
+  final val JSPrototypeFactoryModule = "protoFactory"
 
   /* Values returned by the `jsValueType` helper.
    *

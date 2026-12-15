@@ -278,8 +278,8 @@ class CollectionsTest extends CollectionsTestBase {
       override def compare(o1: Int, o2: Int): Int = o1 - o2
     })
 
-    // Seeded instance: scala.util.Random object uses Math.random (no link on Wasm without JS).
-    val rnd = new scala.util.Random(42)
+    val rnd = new java.util.Random(42)
+
     for (_ <- 0 to 50) {
       val num = rnd.nextInt(10000)
       assertEquals(0, rCmp1.compare(num, num))

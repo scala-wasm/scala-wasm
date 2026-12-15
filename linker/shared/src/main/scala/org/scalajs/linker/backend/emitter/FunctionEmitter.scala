@@ -651,6 +651,8 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
                 val genArray = transformExprNoChar(newArray)
                 val genIndex = transformExprNoChar(newIndex)
 
+                val isRefArray = RefArray.is(array.tpe)
+
                 /* We need to use a checked 'set' if at least one of the following applies:
                  * - Array index out of bounds are checked, or
                  * - Array stores are checked and the array is an array of reference types.
@@ -662,7 +664,7 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
                  */
                 val checked = {
                   (semantics.arrayIndexOutOfBounds != CheckedBehavior.Unchecked) ||
-                  ((semantics.arrayStores != CheckedBehavior.Unchecked) && RefArray.is(array.tpe))
+                  ((semantics.arrayStores != CheckedBehavior.Unchecked) && isRefArray)
                 }
 
                 if (isSplitLongType(lhs.tpe)) {
@@ -697,7 +699,16 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
                     }
                   }
                 } else {
-                  val genRhs = transformExpr(newRhs, lhs.tpe)
+                  /* Because of unsound assignments to reference arrays, the expected
+                   * rhs type for all reference arrays is theoretically `any`.
+                   * It does not make any difference in practice compared to using
+                   * `lhs.tpe` for the JS backend, but it is consistent with the Wasm
+                   * backend, and cleaner anyway.
+                   */
+                  val expectedRhsType =
+                    if (!isRefArray) lhs.tpe
+                    else AnyType
+                  val genRhs = transformExpr(newRhs, expectedRhsType)
 
                   if (checked) {
                     genSyntheticPropApply(genArray, SyntheticProperty.set, genIndex, genRhs)
@@ -1176,6 +1187,9 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
               case _ if isSplitLongType(arg.tpe) =>
                 extractInSyntheticVar(arg)
 
+              case UnaryOp(UnaryOp.ToString, lhs)
+                  if UnaryOp.hasPureToString(lhs.tpe) || noExtractYet =>
+                UnaryOp(UnaryOp.ToString, rec(lhs))
               case arg @ UnaryOp(op, lhs)
                   if canUnaryOpBeExpression(arg) && (UnaryOp.isPureOp(op) || noExtractYet) =>
                 UnaryOp(op, rec(lhs))
@@ -1445,11 +1459,12 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
           false
 
         case tree @ UnaryOp(op, lhs) if canUnaryOpBeExpression(tree) =>
-          if (op == UnaryOp.CheckNotNull)
+          import UnaryOp._
+          if (op == CheckNotNull)
             testNPE(lhs)
-          else if (UnaryOp.isPureOp(op))
+          else if (isPureOp(op) || (op == ToString && hasPureToString(lhs.tpe)))
             test(lhs)
-          else if (UnaryOp.isSideEffectFreeOp(op))
+          else if (isSideEffectFreeOp(op))
             allowUnpure && test(lhs)
           else
             allowSideEffects && test(lhs)
@@ -2760,6 +2775,10 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
               method,
               transformTypedArgs(method.name, args))
 
+        case tree: ApplyWasmImport =>
+          throw new AssertionError(
+              s"Unexpected $tree at ${tree.pos}; Wasm imports are not supported in the JS backend")
+
         case tree: ApplyDynamicImport =>
           transformApplyDynamicImport(tree)
 
@@ -2976,6 +2995,24 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
 
             case BoolToInt =>
               or0(newLhs) // branchless at least in V8 and SpiderMonkey
+
+            case Float_abs | Double_abs => genMathBuiltin("abs", newLhs)
+            case Double_floor           => genMathBuiltin("floor", newLhs)
+            case Double_ceil            => genMathBuiltin("ceil", newLhs)
+            case Double_sqrt            => genMathBuiltin("sqrt", newLhs)
+
+            case ToString =>
+              lhs.tpe match {
+                case CharType =>
+                  genCallHelper(VarField.charToString, transformExpr(lhs, preserveChar = true))
+                case LongType if !useBigIntForLongs =>
+                  val (lo, hi) = transformLongExpr(lhs)
+                  genLongApplyStatic(LongImpl.toString_, lo, hi)
+                case AnyType | AnyNotNullType =>
+                  js.Apply(genGlobalVarRef("String"), List(newLhs))
+                case _ =>
+                  js.StringLiteral("") + newLhs
+              }
           }
 
         case BinaryOp(op, lhs, rhs) =>
@@ -3097,27 +3134,37 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
               js.BinaryOp(JSBinaryOp.!==, newLhs, newRhs)
 
             case String_+ =>
-              def transformToString(arg: Tree): js.Tree = arg.tpe match {
-                case CharType =>
-                  genCallHelper(VarField.charToString, transformExpr(arg, preserveChar = true))
-                case LongType if !useBigIntForLongs =>
-                  val (lo, hi) = transformLongExpr(arg)
-                  genLongApplyStatic(LongImpl.toString_, lo, hi)
+              // Try and fuse ToString operations into the concat, to minimize syntactic overhead
+
+              def hasAutoToString(tpe: Type): Boolean = tpe match {
+                case CharType | AnyType | AnyNotNullType => false
+                case LongType                            => useBigIntForLongs
+                case _                                   => true
+              }
+
+              (lhs, rhs) match {
+                /* If the rhs has an auto ToString, we can trivially get rid of its conversion.
+                 * The evaluation order eval(lhs) -> eval(r) -> ToString(r) is preserved.
+                 */
+                case (_, UnaryOp(UnaryOp.ToString, r)) if hasAutoToString(r.tpe) =>
+                  transformExprNoChar(lhs) + transformExprNoChar(r)
+
+                /* If the lhs has an auto ToString, it is a bit more complicated.
+                 * A single + will correctly trigger the conversion.
+                 * However, the evaluation order is modified. We get:
+                 *   eval(l) -> eval(rhs) -> ToString(l)
+                 * instead of
+                 *   eval(l) -> ToString(l) -> eval(rhs)
+                 * This is fine if either ToString(l) or eval(rhs) is pure.
+                 */
+                case (UnaryOp(UnaryOp.ToString, l), _)
+                    if hasAutoToString(l.tpe) &&
+                      (UnaryOp.hasPureToString(l.tpe) || isPureExpression(rhs)) =>
+                  transformExprNoChar(l) + transformExprNoChar(rhs)
+
                 case _ =>
-                  transformExprNoChar(arg)
+                  transformExprNoChar(lhs) + transformExprNoChar(rhs)
               }
-
-              def knownString(tpe: Type): Boolean = tpe match {
-                case StringType | CharType | LongType => true
-                case _                                => false
-              }
-
-              val lhsString = transformToString(lhs)
-              val rhsString = transformToString(rhs)
-              if (knownString(lhs.tpe) || knownString(rhs.tpe))
-                lhsString + rhsString
-              else
-                (js.StringLiteral("") + lhsString) + rhsString
 
             case Int_+ =>
               lhs match {
@@ -3337,6 +3384,9 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
               unsignedLongComparisonOp(JSBinaryOp.>, LongImpl.gtu)
             case Long_unsigned_>= =>
               unsignedLongComparisonOp(JSBinaryOp.>=, LongImpl.geu)
+
+            case Float_min | Double_min => genMathBuiltin("min", newLhs, newRhs)
+            case Float_max | Double_max => genMathBuiltin("max", newLhs, newRhs)
           }
 
         case NewArray(typeRef, length) =>
@@ -3973,6 +4023,9 @@ private[emitter] class FunctionEmitter(sjsGen: SJSGen) {
 
     private def genFround(arg: js.Tree)(implicit pos: Position): js.Tree =
       genCallPolyfillableBuiltin(FroundBuiltin, arg)
+
+    private def genMathBuiltin(name: String, args: js.Tree*)(implicit pos: Position): js.Tree =
+      js.Apply(genIdentBracketSelect(genGlobalVarRef("Math"), name), args.toList)
 
     private def wrapBigInt32(tree: js.Tree)(implicit pos: Position): js.Tree =
       wrapBigIntN(32, tree)

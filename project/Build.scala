@@ -245,13 +245,19 @@ object MyScalaJSPlugin extends AutoPlugin {
       wantSourceMaps := true,
 
       jsEnv := {
-        scalaJSLinkerConfig.value.moduleKind match {
-          case ModuleKind.WasmComponent =>
-            new WasmtimeEnv()
-
-          case _ =>
-            val config = NodeJSEnv.Config().withSourceMap(wantSourceMaps.value)
-            new NodeJSEnv(config)
+        if (scalaJSLinkerConfig.value.moduleKind == ModuleKind.WasmComponent) {
+          new WasmtimeEnv()
+        } else {
+          val baseConfig = NodeJSEnv.Config().withSourceMap(wantSourceMaps.value)
+          val config = if (scalaJSLinkerConfig.value.wasmFeatures.experimentalUseCustomDescriptors) {
+            baseConfig.withArgs(List(
+              "--experimental-wasm-custom-descriptors",
+              "--experimental-wasm-js-interop",
+            ))
+          } else {
+            baseConfig
+          }
+          new NodeJSEnv(config)
         }
       },
 
@@ -266,10 +272,7 @@ object MyScalaJSPlugin extends AutoPlugin {
           case ModuleKind.NoModule       => "commonjs"
           case ModuleKind.CommonJSModule => "commonjs"
           case ModuleKind.ESModule       => "module"
-
-          case ModuleKind.MinimalWasmModule | ModuleKind.WasmComponent =>
-            // Nonsensical, but we need to emit something
-            "module"
+          case ModuleKind.WasmModule | ModuleKind.WasmComponent     => "module"
         }
 
         val path = target.value / "package.json"
@@ -397,7 +400,7 @@ object Build {
       "1.8.0", "1.9.0", "1.10.0", "1.10.1", "1.11.0", "1.12.0", "1.13.0",
       "1.13.1", "1.13.2", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0",
       "1.18.1", "1.18.2", "1.19.0", "1.20.0", "1.20.1", "1.20.2", "1.21.0",
-      "1.22.0")
+      "1.22.0", "1.23.0")
   val previousVersion = previousVersions.last
 
   private val WasiCliRunModuleInitializerExport =
@@ -585,24 +588,11 @@ object Build {
       },
       autoAPIMappings := true,
 
-      // Add Java Scaladoc mapping
+      // Add Java Scaladoc mapping for the fake rt.jar that sbt can give us
       apiMappings ++= {
         val optRTJar = {
-          val bootClasspath = System.getProperty("sun.boot.class.path")
-          if (bootClasspath != null) {
-            // JDK <= 8, there is an rt.jar (or classes.jar) on the boot classpath
-            val jars = bootClasspath.split(java.io.File.pathSeparator)
-            def matches(path: String, name: String): Boolean =
-              path.endsWith(s"${java.io.File.separator}$name.jar")
-            val jar = jars.find(matches(_, "rt")) // most JREs
-              .orElse(jars.find(matches(_, "classes"))) // Java 6 on Mac OS X
-              .get
-            Some(file(jar))
-          } else {
-            // JDK >= 9, maybe sbt gives us a fake rt.jar in `scala.ext.dirs`
-            val scalaExtDirs = Option(System.getProperty("scala.ext.dirs"))
-            scalaExtDirs.map(extDirs => file(extDirs) / "rt.jar")
-          }
+          val scalaExtDirs = Option(System.getProperty("scala.ext.dirs"))
+          scalaExtDirs.map(extDirs => file(extDirs) / "rt.jar")
         }
 
         optRTJar.fold[Map[File, URL]] {
@@ -1030,7 +1020,7 @@ object Build {
         "2.13.17",
         "2.13.18",
       ),
-      cross3ScalaVersions := Seq("3.8.3"),
+      cross3ScalaVersions := Seq("3.9.0"),
 
       default212ScalaVersion := cross212ScalaVersions.value.last,
       default213ScalaVersion := cross213ScalaVersions.value.last,
@@ -1041,8 +1031,8 @@ object Build {
         val fullVersion = System.getProperty("java.version")
         val v = fullVersion.stripPrefix("1.").takeWhile(_.isDigit).toInt
         sLog.value.info(s"Detected JDK version $v")
-        if (v < 8)
-          throw new MessageOnlyException("This build requires JDK 8 or later. Aborting.")
+        if (v < 17)
+          throw new MessageOnlyException("This build requires JDK 17 or later. Aborting.")
         v
       },
 
@@ -1071,6 +1061,7 @@ object Build {
             testComponentModel,
             reversi, testingExample, testSuite, testSuiteJVM,
             javalibExtDummies, testSuiteEx, testSuiteExJVM, testSuiteLinker,
+            wasmInteropTests,
             partest, partestSuite,
             scalaTestSuite
         ).flatMap(_.componentProjects)
@@ -1330,8 +1321,11 @@ object Build {
           previousVersions.map { version =>
             // Prior to Scala.js 1.11.0, the javalib IR files were in scalajs-library
             val artifactName = CrossVersion.partialVersion(version) match {
-              case Some((1L, minor)) if minor < 11 => s"scalajs-library_$binVer"
-              case _                               => "scalajs-javalib"
+              case Some((1L, minor)) if minor < 11 =>
+                if (binVer == "3") "scalajs-library_2.13"
+                else s"scalajs-library_$binVer"
+              case _ =>
+                "scalajs-javalib"
             }
 
             val jars = lm.retrieve("org.scala-js" % artifactName % version intransitive(),
@@ -1382,10 +1376,10 @@ object Build {
       commonLinkerSettings,
 
       libraryDependencies ++= Seq(
-          "com.google.javascript" % "closure-compiler" % "v20220202",
+          "com.google.javascript" % "closure-compiler" % "v20240317",
           "com.google.jimfs" % "jimfs" % "1.1" % "test",
-          "org.scala-js" %% "scalajs-env-nodejs" % "1.6.0" % "test",
-          "org.scala-js" %% "scalajs-js-envs-test-kit" % "1.6.0" % "test"
+          "org.scala-js" %% "scalajs-env-nodejs" % "1.7.0" % "test",
+          "org.scala-js" %% "scalajs-js-envs-test-kit" % "1.7.0" % "test"
       ) ++ (
           parallelCollectionsDependencies(scalaVersion.value)
       ),
@@ -1457,7 +1451,7 @@ object Build {
       name := "Scala.js sbt test adapter",
       libraryDependencies ++= Seq(
           "org.scala-sbt" % "test-interface" % "1.0",
-          "org.scala-js" %% "scalajs-js-envs" % "1.6.0",
+          "org.scala-js" %% "scalajs-js-envs" % "1.7.0",
           "com.google.jimfs" % "jimfs" % "1.1" % "test",
       ),
       libraryDependencies ++= JUnitDeps,
@@ -1481,14 +1475,14 @@ object Build {
       pluginCrossBuild / sbtVersion := {
         scalaBinaryVersion.value match {
           case "2.12" => "1.9.0"
-          case _      => "2.0.0"
+          case _      => "2.1.0"
         }
       },
 
       scriptedSbt := {
         scalaBinaryVersion.value match {
           case "2.12" => "1.9.0"
-          case _      => "2.0.0"
+          case _      => "2.1.0"
         }
       },
 
@@ -1521,8 +1515,8 @@ object Build {
         }
       },
 
-      libraryDependencies += ("org.scala-js" %% "scalajs-js-envs" % "1.6.0"),
-      libraryDependencies += ("org.scala-js" %% "scalajs-env-nodejs" % "1.6.0"),
+      libraryDependencies += ("org.scala-js" %% "scalajs-js-envs" % "1.7.0"),
+      libraryDependencies += ("org.scala-js" %% "scalajs-env-nodejs" % "1.7.0"),
       libraryDependencies += ("io.github.scala-wasm" %% "scalajs-env-wasmtime-input" % "0.1.0"),
 
       scriptedLaunchOpts += "-Dplugin.version=" + version.value,
@@ -2165,7 +2159,7 @@ object Build {
       scalaJSLinkerConfig ~= {
         _.withPrettyPrint(true)
          .withESFeatures(_.withUseWebAssembly(true).withESVersion(ESVersion.ES2022))
-         .withModuleKind(ModuleKind.MinimalWasmModule)
+         .withModuleKind(ModuleKind.WasmModule)
       },
       jsEnv := {
         val config = NodeJSEnv.Config().withArgs(List(
@@ -2298,9 +2292,9 @@ object Build {
           case `default212Version` =>
             if (!useMinifySizes) {
               Some(ExpectedSizes(
-                  fastLink = 621000 to 622000,
+                  fastLink = 612000 to 613000,
                   fullLink = 284000 to 285000,
-                  fastLinkGz = 75000 to 76000,
+                  fastLinkGz = 74000 to 75000,
                   fullLinkGz = 44000 to 45000,
               ))
             } else {
@@ -2315,17 +2309,17 @@ object Build {
           case `default213Version` =>
             if (!useMinifySizes) {
               Some(ExpectedSizes(
-                  fastLink = 440000 to 441000,
-                  fullLink = 263000 to 264000,
-                  fastLinkGz = 58000 to 59000,
-                  fullLinkGz = 43000 to 44000,
+                  fastLink = 428000 to 429000,
+                  fullLink = 255000 to 256000,
+                  fastLinkGz = 56000 to 57000,
+                  fullLinkGz = 42000 to 43000,
               ))
             } else {
               Some(ExpectedSizes(
-                  fastLink = 305000 to 307000,
-                  fullLink = 263000 to 264000,
-                  fastLinkGz = 48000 to 49000,
-                  fullLinkGz = 43000 to 44000,
+                  fastLink = 295000 to 396000,
+                  fullLink = 255000 to 256000,
+                  fastLinkGz = 47000 to 48000,
+                  fullLinkGz = 42000 to 43000,
               ))
             }
 
@@ -2373,46 +2367,24 @@ object Build {
       },
 
       Test / unmanagedSourceDirectories ++= {
-        val config = (Test / scalaJSLinkerConfig).value
-
-        val isWasmNoJS = config.moduleKind match {
-          case ModuleKind.MinimalWasmModule | ModuleKind.WasmComponent => true
-          case _                                                       => false
-        }
-
         val testDir = (Test / sourceDirectory).value
         val sharedTestDir =
           testDir.getParentFile.getParentFile.getParentFile / "shared/src/test"
-        val jsTestDir =
-          testDir.getParentFile.getParentFile.getParentFile / "js/src/test"
+        val jsWasmTestDir =
+          testDir.getParentFile.getParentFile.getParentFile / "js-wasm/src/test"
 
         val javaV = javaVersion.value
         val scalaV = scalaVersion.value
 
-        if (isWasmNoJS) {
-          List(
-            sharedTestDir / "scala",
-            jsTestDir, // run only a few tests (filtered out in sources)
-            sharedTestDir / "require-scala2",
-            collectionsEraDependentDirectory(scalaV, sharedTestDir)
-          )
-        } else {
-          List(sharedTestDir / "scala", sharedTestDir / "require-scala2") :::
-          collectionsEraDependentDirectory(scalaV, sharedTestDir) ::
-          includeIf(sharedTestDir / "require-jdk11", javaV >= 11) :::
-          includeIf(sharedTestDir / "require-jdk17", javaV >= 17) :::
-          includeIf(sharedTestDir / "require-jdk21", javaV >= 21) :::
-          includeIf(testDir / "require-scala2", isJSTest)
-        }
+        List(sharedTestDir / "scala", sharedTestDir / "require-scala2") :::
+        collectionsEraDependentDirectory(scalaV, sharedTestDir) ::
+        includeIf(sharedTestDir / "require-jdk21", javaV >= 21) :::
+        includeIf(testDir / "require-scala2", isJSTest) :::
+        includeIf(jsWasmTestDir / "scala", isJSTest)
       },
 
       Test / sources := {
         val config = (Test / scalaJSLinkerConfig).value
-
-        val isWasmNoJS = config.moduleKind match {
-          case ModuleKind.MinimalWasmModule | ModuleKind.WasmComponent => true
-          case _                                                       => false
-        }
 
         def endsWith(f: File, suffix: String): Boolean =
           f.getPath().replace('\\', '/').endsWith(suffix)
@@ -2421,7 +2393,7 @@ object Build {
           f.getPath().replace('\\', '/').contains(substr)
 
         val originalSources = (Test / sources).value
-        if (!isWasmNoJS) {
+        if (config.moduleKind != ModuleKind.WasmComponent) {
           originalSources
         } else {
           originalSources
@@ -2531,14 +2503,14 @@ object Build {
 
   def testSuiteJSExecutionFilesSetting: Setting[_] = {
     jsEnvInput := {
-      val baseInputs = jsEnvInput.value
-      val linkerConfig = scalaJSLinkerConfig.value
-      if (linkerConfig.moduleKind == ModuleKind.WasmComponent) {
-        baseInputs
+      val input = jsEnvInput.value
+      val moduleKind = scalaJSLinkerConfig.value.moduleKind
+      if (moduleKind == ModuleKind.WasmModule || moduleKind == ModuleKind.WasmComponent) {
+        input
       } else {
         val resourceDir = (Test / resourceDirectory).value
         val f = (resourceDir / "NonNativeJSTypeTestNatives.js").toPath
-        Input.Script(f) +: baseInputs
+        Input.Script(f) +: input
       }
     }
   }
@@ -2556,6 +2528,23 @@ object Build {
       testSuiteCommonSettings(isJSTest = true),
       name := "Scala.js test suite",
 
+      // Remove js/src/test/ if we have a Wasm-only module kind
+      Test / unmanagedSourceDirectories := {
+        val testDir = (Test / sourceDirectory).value
+        val prev = (Test / unmanagedSourceDirectories).value
+
+        val linkerConfig = scalaJSStage.value match {
+          case FastOptStage => (Compile / fastLinkJS / scalaJSLinkerConfig).value
+          case FullOptStage => (Compile / fullLinkJS / scalaJSLinkerConfig).value
+        }
+
+        if (linkerConfig.moduleKind == ModuleKind.WasmModule ||
+            linkerConfig.moduleKind == ModuleKind.WasmComponent)
+          prev.filterNot(_.relativeTo(testDir).isDefined)
+        else
+          prev
+      },
+
       Test / unmanagedSourceDirectories ++= {
         val testDir = (Test / sourceDirectory).value
         val scalaV = scalaVersion.value
@@ -2567,49 +2556,47 @@ object Build {
 
         val esVersion = linkerConfig.esFeatures.esVersion
         val moduleKind = linkerConfig.moduleKind
-        val hasModules = moduleKind != ModuleKind.NoModule
-        val isWebAssembly = linkerConfig.esFeatures.useWebAssembly
+        val hasModules =
+          moduleKind != ModuleKind.NoModule &&
+          moduleKind != ModuleKind.WasmModule &&
+          moduleKind != ModuleKind.WasmComponent
+        val hasJSInterop = moduleKind != ModuleKind.WasmModule &&
+          moduleKind != ModuleKind.WasmComponent
+        val isWebAssembly = !hasJSInterop || linkerConfig.esFeatures.useWebAssembly
 
         val hasAsyncAwait =
-          if (isWebAssembly) linkerConfig.wasmFeatures.useJSPI
+          if (isWebAssembly) hasJSInterop && linkerConfig.wasmFeatures.useJSPI
           else esVersion >= ESVersion.ES2017
 
-        val isWasmNoJS = linkerConfig.moduleKind match {
-          case ModuleKind.MinimalWasmModule | ModuleKind.WasmComponent => true
-          case _                                                       => false
-        }
-
-        if (isWasmNoJS) Nil
-        else {
-          collectionsEraDependentDirectory(scalaV, testDir) ::
-          includeIf(testDir / "require-new-target",
-              esVersion >= ESVersion.ES2015) :::
-          includeIf(testDir / "require-exponent-op",
-              esVersion >= ESVersion.ES2016) :::
-          includeIf(testDir / "require-async-await",
-              hasAsyncAwait) :::
-          includeIf(testDir / "require-orphan-await",
-              hasAsyncAwait && isWebAssembly) :::
-          includeIf(testDir / "require-modules",
-              hasModules) :::
-          includeIf(testDir / "require-multi-modules",
-              hasModules && !linkerConfig.closureCompiler && !isWebAssembly) :::
-          includeIf(testDir / "require-dynamic-import",
-              moduleKind == ModuleKind.ESModule) :::
-          includeIf(testDir / "require-esmodule",
-              moduleKind == ModuleKind.ESModule)
-        }
+        includeIf(collectionsEraDependentDirectory(scalaV, testDir),
+            // only contains JS collection adapter tests
+            hasJSInterop) :::
+        includeIf(testDir / "require-new-target",
+            hasJSInterop && esVersion >= ESVersion.ES2015) :::
+        includeIf(testDir / "require-exponent-op",
+            hasJSInterop && esVersion >= ESVersion.ES2016) :::
+        includeIf(testDir / "require-async-await",
+            hasAsyncAwait) :::
+        includeIf(testDir / "require-orphan-await",
+            hasAsyncAwait && isWebAssembly) :::
+        includeIf(testDir / "require-modules",
+            hasModules) :::
+        includeIf(testDir / "require-multi-modules",
+            hasModules && !linkerConfig.closureCompiler && !isWebAssembly) :::
+        includeIf(testDir / "require-dynamic-import",
+            moduleKind == ModuleKind.ESModule) :::
+        includeIf(testDir / "require-esmodule",
+            moduleKind == ModuleKind.ESModule)
       },
 
       Test / unmanagedResourceDirectories ++= {
         val testDir = (Test / sourceDirectory).value
 
         scalaJSLinkerConfig.value.moduleKind match {
-          case ModuleKind.NoModule          => Nil
-          case ModuleKind.CommonJSModule    => Seq(testDir / "resources-commonjs")
-          case ModuleKind.ESModule          => Seq(testDir / "resources-esmodule")
-          case ModuleKind.MinimalWasmModule => Nil
-          case ModuleKind.WasmComponent     => Nil
+          case ModuleKind.NoModule       => Nil
+          case ModuleKind.CommonJSModule => Seq(testDir / "resources-commonjs")
+          case ModuleKind.ESModule       => Seq(testDir / "resources-esmodule")
+          case ModuleKind.WasmModule | ModuleKind.WasmComponent     => Nil
         }
       },
 
@@ -2618,10 +2605,10 @@ object Build {
 
       scalaJSLinkerConfig ~= { _.withSemantics(TestSuiteLinkerOptions.semantics _) },
 
-      // For ModuleInitializers tests, currently excluding from pure Wasm tests
+      // The component test harness supplies its own initializer export.
       Test / scalaJSModuleInitializers ++= {
         (Test / scalaJSLinkerConfig).value.moduleKind match {
-          case ModuleKind.MinimalWasmModule | ModuleKind.WasmComponent =>
+          case ModuleKind.WasmComponent =>
             Nil
           case _ =>
             TestSuiteLinkerOptions.moduleInitializers
@@ -2663,7 +2650,7 @@ object Build {
           "isNoModule" -> (moduleKind == ModuleKind.NoModule),
           "isESModule" -> (moduleKind == ModuleKind.ESModule),
           "isCommonJSModule" -> (moduleKind == ModuleKind.CommonJSModule),
-          "isMinimalWasmModule" -> (moduleKind == ModuleKind.MinimalWasmModule),
+          "isWasmModule" -> (moduleKind == ModuleKind.WasmModule),
           "isWasmComponent" -> (moduleKind == ModuleKind.WasmComponent),
           "usesClosureCompiler" -> linkerConfig.closureCompiler,
           "hasMinifiedNames" -> (linkerConfig.closureCompiler || linkerConfig.minify),
@@ -2678,6 +2665,7 @@ object Build {
           "esVersion" -> linkerConfig.esFeatures.esVersion.edition,
           "useECMAScript2015Semantics" -> linkerConfig.esFeatures.useECMAScript2015Semantics,
           "isWebAssembly" -> linkerConfig.esFeatures.useWebAssembly,
+          "hasWasmCustomDescriptors" -> linkerConfig.wasmFeatures.experimentalUseCustomDescriptors,
         )
       },
 
@@ -2724,17 +2712,41 @@ object Build {
         Seq(outFile)
       }.taskValue,
 
-      /* Blacklist LongTest.scala in FullOpt, because it generates so much
-       * code, through optimizer-based generative programming, that Closure
-       * loses it on that code.
-       */
       Test / sources := {
-        val prev = (Test / sources).value
+        val originalSources = (Test / sources).value
+        val config = (Test / scalaJSLinkerConfig).value
+
+        val isWasmNoJS = config.moduleKind match {
+          case ModuleKind.WasmModule | ModuleKind.WasmComponent => true
+          case _                     => false
+        }
+
+        def endsWith(file: File, suffix: String): Boolean =
+          file.getPath.replace('\\', '/').endsWith(suffix)
+
+        def contains(file: File, substr: String): Boolean =
+          file.getPath.replace('\\', '/').contains(substr)
+
+        // Blacklist of things that do not currently link under WasmModule
+        val filteredSources: Seq[File] = if (!isWasmNoJS) {
+          originalSources
+        } else {
+          originalSources
+            .filter(f =>
+              !endsWith(f, "/URITest.scala") && // TODO implement without JS interop
+              !contains(f, "/testsuite/javalib/util/regex/") // TODO implement ju.regex.*
+            )
+        }
+
+        /* Blacklist LongTest.scala in FullOpt, because it generates so much
+         * code, through optimizer-based generative programming, that Closure
+         * cannot handle it.
+         */
         scalaJSStage.value match {
           case FastOptStage =>
-            prev
+            filteredSources
           case FullOptStage =>
-            prev.filter(!_.getPath.replace('\\', '/').endsWith("compiler/LongTest.scala"))
+            filteredSources.filter(f => !endsWith(f, "compiler/LongTest.scala"))
         }
       },
 
@@ -2811,6 +2823,7 @@ object Build {
       Test / javaOptions ++= Seq(
           "-Dfile.encoding=UTF-8",
           "-Duser.country=", "-Duser.language=",
+          "-Duser.timezone=Etc/GMT",
           "-Dline.separator=\n"
       ),
 
@@ -2887,6 +2900,17 @@ object Build {
       testSuiteExCommonSettings(isJSTest = true),
       name := "Scala.js test suite ex",
       Compile / publishArtifact := false,
+
+      // Remove js/src/test/ if we have a Wasm-only module kind
+      Test / unmanagedSourceDirectories := {
+        val testDir = (Test / sourceDirectory).value
+        val prev = (Test / unmanagedSourceDirectories).value
+        val config = (Test / scalaJSLinkerConfig).value
+        if (config.moduleKind == ModuleKind.WasmModule)
+          prev.filterNot(_.relativeTo(testDir).isDefined)
+        else
+          prev
+      },
   ).withScalaJSCompiler.withScalaJSJUnitPlugin.dependsOnLibrary.dependsOn(
       javalibExtDummies, jUnitRuntime, testBridge % "test", testSuite
   )
@@ -2927,6 +2951,56 @@ object Build {
           "project/TestSuiteLinkerOptions.scala"
       }
   ).withScalaJSCompiler.dependsOnLibrary.dependsOn(linkerJS)
+
+  lazy val wasmInteropTests: MultiScalaProject = MultiScalaProject(
+      id = "wasmInteropTests", base = file("wasm-interop-tests")
+  ).enablePlugins(
+      MyScalaJSPlugin
+  ).settings(
+      commonSettings,
+
+      scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.WasmModule)),
+
+      Test / jsEnv := {
+        val helperModulesDir = target.value / "helpers-modules"
+
+        val storageTypesAndTheirModuleBytes: List[(String, Array[Byte])] = List(
+          "i8" -> WasmGCArrayAccessModules.i8ArrayModuleBytes,
+          "i16" -> WasmGCArrayAccessModules.i16ArrayModuleBytes,
+          "i32" -> WasmGCArrayAccessModules.i32ArrayModuleBytes,
+          "i64" -> WasmGCArrayAccessModules.i64ArrayModuleBytes,
+          "f32" -> WasmGCArrayAccessModules.f32ArrayModuleBytes,
+          "f64" -> WasmGCArrayAccessModules.f64ArrayModuleBytes,
+        )
+
+        for ((storageType, moduleBytes) <- storageTypesAndTheirModuleBytes) {
+          val f = helperModulesDir / s"${storageType}ArrayAccess.wasm"
+          IO.write(f, moduleBytes)
+        }
+
+        val linkerOutput = (Compile / fastLinkJSOutput).value
+        val baseConfig = NodeJSEnv.Config()
+          .withEnv(Map(
+            "SCALAJS_LINKER_OUTPUT" -> linkerOutput.toString(),
+            "HELPER_MODULES_DIR" -> helperModulesDir.toString(),
+          ))
+        val config = if (scalaJSLinkerConfig.value.wasmFeatures.experimentalUseCustomDescriptors) {
+          baseConfig.withArgs(List("--experimental-wasm-custom-descriptors"))
+        } else {
+          baseConfig
+        }
+        new NodeJSEnv(config)
+      },
+
+      Test / jsEnvInput := {
+        val resourceDir = (Test / resourceDirectory).value
+        val f = (resourceDir / "runtests.mjs").toPath
+        Input.ESModule(f) :: Nil
+      },
+
+      // let me run Test/run
+      Test / scalaJSUseMainModuleInitializer := true,
+  ).withScalaJSCompiler.dependsOnLibrary
 
   def shouldPartestSetting(partestSuite: LocalProject) = Def.settings(
       shouldPartest := {

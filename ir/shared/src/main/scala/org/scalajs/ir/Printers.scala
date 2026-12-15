@@ -145,6 +145,7 @@ object Printers {
         case node: ClassDef          => print(node)
         case node: MemberDef         => print(node)
         case node: JSConstructorBody => printBlock(node.allStats)
+        case node: TopLevelImportDef => print(node)
         case node: TopLevelExportDef => print(node)
       }
     }
@@ -358,6 +359,13 @@ object Printers {
           print(method)
           printArgs(args)
 
+        case ApplyWasmImport(className, method, args) =>
+          print("wasmImport ")
+          print(className)
+          print("::")
+          print(method)
+          printArgs(args)
+
         case ApplyDynamicImport(flags, className, method, args) =>
           print("dynamicImport ")
           print(className)
@@ -454,6 +462,14 @@ object Printers {
             case Long_clz => p("<clz>(", ")")
 
             case UnsignedIntToLong => p("<toLongUnsigned>(", ")")
+
+            case Float_abs    => p("<abs>(", ")")
+            case Double_abs   => p("<abs>(", ")")
+            case Double_floor => p("<floor>(", ")")
+            case Double_ceil  => p("<ceil>(", ")")
+            case Double_sqrt  => p("<sqrt>(", ")")
+
+            case ToString => p("<toString>(", ")")
           }
 
         case BinaryOp(BinaryOp.Int_-, IntLiteral(0), rhs) =>
@@ -493,13 +509,18 @@ object Printers {
           print(rhs)
           print(']')
 
-        case BinaryOp(op, lhs, rhs) if BinaryOp.isClassOp(op) =>
+        case BinaryOp(op, lhs, rhs)
+            if BinaryOp.isClassOp(op) || (op >= BinaryOp.Float_min && op <= BinaryOp.Double_max) =>
           import BinaryOp._
           print((op: @switch) match {
             case Class_isInstance       => "isInstance("
             case Class_isAssignableFrom => "isAssignableFrom("
             case Class_cast             => "cast("
             case Class_newArray         => "newArray("
+            case Float_min              => "min("
+            case Float_max              => "max("
+            case Double_min             => "min("
+            case Double_max             => "max("
           })
           print(lhs)
           print(", ")
@@ -1041,7 +1062,7 @@ object Printers {
       print(" ")
       printColumn(
           fields ::: methods ::: jsConstructor.toList :::
-          jsMethodProps ::: jsNativeMembers ::: witNativeMembers ::: topLevelExportDefs,
+          jsMethodProps ::: topLevelImportDefs ::: witNativeMembers ::: topLevelExportDefs,
           "{", "", "}")
     }
 
@@ -1120,15 +1141,7 @@ object Printers {
             printBlock(body)
           }
 
-        case JSNativeMemberDef(flags, name, jsNativeLoadSpec) =>
-          print(flags.namespace.prefixString)
-          print("native ")
-          print(name)
-          print(" loadfrom ")
-          print(jsNativeLoadSpec)
-
-        case WitNativeMemberDef(flags, scope, name,
-                method, signature) =>
+        case WitNativeMemberDef(flags, scope, name, method, _) =>
           print(flags.namespace.prefixString)
           print("wit ")
           print(method)
@@ -1136,6 +1149,28 @@ object Printers {
           printEscapeJS(WitScope.importModuleName(scope), out)
           print("\" ")
           printWitFunctionName(name)
+      }
+    }
+
+    def print(topLevelImportDef: TopLevelImportDef): Unit = {
+      topLevelImportDef match {
+        case JSNativeMemberDef(flags, name, jsNativeLoadSpec) =>
+          print(flags.namespace.prefixString)
+          print("native ")
+          print(name)
+          print(" loadfrom ")
+          print(jsNativeLoadSpec)
+
+        case WasmImportedMethodDef(flags, name, args, resultType, moduleName, funcName) =>
+          print(flags.namespace.prefixString)
+          print("(import \"")
+          printEscapeJS(moduleName, out)
+          print("\" \"")
+          printEscapeJS(funcName, out)
+          print("\" (func ")
+          print(name)
+          printSig(args, None, resultType)
+          print("))")
       }
     }
 
@@ -1164,6 +1199,13 @@ object Printers {
           print(" as \"")
           printEscapeJS(exportName, out)
           print("\"")
+
+        case TopLevelWasmMethodExportDef(_, exportName, methodName) =>
+          print("(export \"")
+          printEscapeJS(exportName, out)
+          print("\" (func ")
+          print(methodName)
+          print("))")
 
         case WitExportDef(scope, name, methodDef, signature) =>
           // TODO

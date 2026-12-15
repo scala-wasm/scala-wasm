@@ -25,6 +25,10 @@ It must be enabled with `StandardConfig().withWasmFeatures(_.withUseJSPI(true))`
 
 Since the loader needs a top-level `await`, we require at least `ESVersion.ES2022` in `esFeatures`.
 
+With `withWasmFeatures(_.withUseCustomDescriptor(true))`, we also require
+
+* The [Custom Descriptors proposal](https://github.com/WebAssembly/custom-descriptors)
+
 All our heap values are allocated as GC data structures.
 We do not use the linear memory of WebAssembly at all.
 
@@ -73,6 +77,10 @@ This table is for reference.
 
 Non-nullable variants of the reference types are translated to non-nullable Wasm `ref` types.
 
+With *custom descriptors*, exact variants are translated to `exact` Wasm heap types.
+
+In no-JS module kinds, strings are represented as actual instances of `jl.String`, with magic fields (for more details, see the "Strings" section).
+
 ### Nothing
 
 Wasm does not have a bottom type that we can express at the "user level".
@@ -95,6 +103,8 @@ The declared supertypes of those `struct`s follow the *class* hierarchy (ignorin
 The `vtable` reference is immutable.
 User-defined fields are always mutable as the WebAssembly level, since they are mutated in the constructors.
 
+In no-JS module kinds, Scala.js objects also have a mutable `idHashCode` field following the `vtable` (for more details, see the "Identity hash code" section).
+
 For example, given the following IR classes:
 
 ```scala
@@ -112,11 +122,13 @@ We define the following GC structs:
 ```wat
 (type $c.A (sub $c.java.lang.Object (struct
   (field $vtable (ref $v.A))
+  (field $idHashCode (mut i32)) -- no-JS Wasm only
   (field $f.A.x (mut i32)))
 ))
 
 (type $c.B (sub $c.A (struct
   (field $vtable (ref $v.B))
+  (field $idHashCode (mut i32)) -- no-JS Wasm only
   (field $f.A.x (mut i32))
   (field $f.B.y (mut f64)))
 ))
@@ -124,6 +136,10 @@ We define the following GC structs:
 
 As required in Wasm structs, all fields are always repeated in substructs.
 Declaring a parent struct type does not imply inheritance of the fields.
+
+When enabling *custom descriptors*, the vtables are not stored as user-space fields in the structs.
+Instead, they are the *descriptors* of said structs.
+See [vtables with custom descriptors](#vtables-with-custom-descriptors) below for the details.
 
 ### Methods and statically resolved calls
 
@@ -289,6 +305,47 @@ The table entry forwarder for `A.foo` looks as follows:
 
 A virtual call to `a.foo(1)` is compiled as you would expect: lookup the function reference in the vtable and call it.
 
+### vtables with custom descriptors
+
+When using custom descriptors (`wasmFeatures.useCustomDescriptors` set to `true`), the vtables are not stored as user-space fields of the class structs.
+Instead, they are the *descriptors* of the structs themselves.
+The definitions of `$c.A`, `$c.B` and their vtables are then amended as follows:
+
+```wat
+(type $c.A (sub $c.java.lang.Object (descriptor $v.A) (struct
+  ;; no $vtable field
+  (field $f.A.x (mut i32)))
+))
+(type $v.A (sub $v.java.lang.Object (describes $c.A) (struct
+  ;; ... as before
+)))
+
+(type $c.B (sub $c.A (descriptor $v.B) (struct
+  ;; no $vtable field
+  (field $f.A.x (mut i32))
+  (field $f.B.y (mut f64)))
+))
+(type $v.helloworld.B (sub $v.A (describes $c.B) (struct
+  ;; ... as before
+)))
+```
+
+There must be a 1-1 relationship between descriptor type and described type, and it must hold that `$describedA <: $describedB` iff `$descriptorA <: $descriptorB`.
+We naturally have this for all our real vtable types.
+However recall that `$v.java.lang.Object` extends `$typeData`, which is therefore a descriptor type.
+We introduce `$typeDataDescribed` as a fake type to be the type described by `$typeData`, and `$c.java.lang.Object` extends `$typeDataDescribed`.
+That completes the rectangle mandated by the validation rules:
+
+```
+ $typeDataDescribed  --described-by-->   $typeData
+       ↑                                     ↑
+    extends                               extends
+       |                                     |
+$c.java.lang.Object  --described-by-->  $v.java.lang.Object
+```
+
+The object model is otherwise unchanged.
+
 ### itables and interface method calls
 
 Before the function pointers for virtual call dispatch, each vtable contains the method tables for interface call dispatch.
@@ -369,6 +426,10 @@ Due to our strong interoperability guarantees with JavaScript, the universal (bo
 For example, a boxed `int` must be a JavaScript `number`.
 The only Wasm type that can store references to both GC structs and arbitrary JavaScript `number`s is `anyref` (an alias of `(ref null any)`).
 That is why we transform the types of ancestors of hijacked classes to the Wasm type `anyref`.
+
+Boxed `char` and `long` are represented as actual instances of `jl.Character` and `jl.Long`, with a magic field for the boxed value.
+
+In no-JS module kinds, this is also the case for other boxes: `boolean` as `jl.Boolean`, `undefined` as `jl.Void`, and numbers that do not fit in `i31ref` as `jl.Double`.
 
 ### Boxing
 
@@ -538,6 +599,8 @@ This is not great, but given the requirement that reference array types be (unso
 The indirection to get at `$arrayUnderlying` elements is not ideal either, but is no different than what we do in the JS backend with the `u` field.
 In the future, Wasm might provide the ability to [nest an array in a flat layout at the end of a struct](https://github.com/WebAssembly/gc/blob/main/proposals/gc/Post-MVP.md#nested-data-structures).
 
+With *custom descriptors*, we also define distinct vtable types for each of the `$XArray` structs, because described and descriptor structs must always correspond 1-1.
+
 ## Order of definitions in the Wasm module
 
 For most definitions, Wasm does not care in what order things are defined in a module.
@@ -557,11 +620,12 @@ For type definitions, we use the following ordering:
    1. Some types referred to from `$typeData`, in no particular order.
    2. The `$typeData` struct definition (it is a supertype of the vtable types, so it must come early).
    3. For each Scala class or interface in increasing order of ancestor count (the same order we use in the JS backend), if applicable:
-      1. Its vtable type (e.g., `$v.java.lang.Object`)
-      2. Its object struct type (e.g., `$c.java.lang.Object`)
+      1. Its object struct type (e.g., `$c.java.lang.Object`)
+      2. Its vtable type (e.g., `$v.java.lang.Object`)
       3. Its itable type (e.g., `$it.java.lang.Comparable`)
    4. Function types appearing in vtables and itables, interspersed with the above in no particular order.
    5. The `$XArray` struct definitions (e.g., `$BooleanArray`), which are subtypes of `$c.java.lang.Object`.
+      1. With their vtable types, when using *custom descriptors*.
 3. All the other types, in no particular order, among which:
    * Function types that do not appear in vtables and itables, including the method implementation types and auto-generated function types for block types
    * Closure data struct types
@@ -638,6 +702,10 @@ We implement `IdentityHashCode` in the same way as the JS backend:
 
 This is implemented in the function `identityHashCode` in `CoreWasmLib`.
 
+In no-JS module kinds, there is no JavaScript `WeakMap`.
+Instead, every Scala.js object struct has a mutable i32 `idHashCode` field initialized to `0`.
+The `identityHashCode` helper allocates a fresh value by incrementing `lastIDHashCode`, stores it in that field, and reuses it on later calls.
+
 ### Strings
 
 As mentioned above, strings are represented as JS `string`s.
@@ -651,6 +719,36 @@ The import name is the string value.
 That means that only valid Unicode strings can be imported that way (import names must be valid UTF-8).
 For string constants that are not valid Unicode strings, we generate a dedicated dictionary from our JavaScript loader, in yet another (regular) imported module.
 
+In no-JS module kinds, strings are represented as `jl.String`, with magic fields.
+To make string concatenation faster, we use a linked-list-like data structure.
+
+`jl.String` has 3 magic fields: `chars`, `length` and `left`.
+
+```wat
+(type $i16Array (array (mut i16)))
+(type $c.java.lang.String
+  (sub $c.java.lang.Object (struct
+    (field $vtable (ref $v.java.lang.String))
+    (field $idHashCode (mut i32))
+    (field $chars (mut (ref $i16Array)))
+    (field $length i32)
+    (field $left (mut (ref null $c.java.lang.String))))))
+```
+
+The logical contents of a string is:
+
+1. The logical contents of `left` if non-null, followed by
+2. The `chars`.
+
+The `length` field contains the total length.
+
+When two strings are concatenated as `a + b`, the resulting string uses `b`'s `chars` and sets `left` to a reference to `a` (see `stringConcat`).
+
+When the actual contiguous chars for the whole string is needed, `getWholeChars` traverses all strings reachable from the right-most string and copies their `chars` into a new, flat `i16` array.
+It stores that array into `chars`, clears `left` to `null`, and returns the flattened string.
+
+This strategy allows a sequence of *appends* to a string to remain *O(n)*, as it typically behaves on JS engines.
+
 ## JavaScript interoperability
 
 The most difficult aspects of JavaScript interoperability are related to hijacked classes, which we already mentioned.
@@ -659,6 +757,9 @@ Other than that, we have:
 * a number of IR nodes with JS operation semantics (starting with `JS...`),
 * closures, and
 * non-native JS classes.
+
+For no-JS module kinds, IR nodes that require JS interop are rejected during the reachability analysis.
+Host interaction is only available through explicit Wasm imports and exports generated from `@WasmImport` and `@WasmExport`.
 
 ### JS operation IR nodes
 
@@ -789,6 +890,17 @@ We can then statically know the number of elements of that array and how to pass
 
 Furthermore, we could fuse `preSuperStats` and `superArgs` in a single Wasm function, returning both the `preSuperEnv` and the arguments to the super constructor call.
 
+### `@JSExport` (with custom descriptors only)
+
+When using *custom descriptors*, we add support for `@JSExport`ed methods and properties.
+
+For each class that defines at least one `@JSExport` (and at the very least, for `jl.Object` and `jl.Throwable`), we create an accompanying JS prototype object.
+It is stored as the first field of the vtables (i.e., the descriptors), so that the VM picks them as actual JS prototypes of our Wasm structs.
+
+The prototype for each class defines the exported members, and forwards them to Wasm.
+We configure prototype chains to deal with inherited exports: each prototype is linked to the prototype of the closest ancestor that has one (this can skip classes in the hierarchy, when they do not define any `@JSExport`).
+For `jl.Throwable`, we set the parent prototype to be `Error.prototype`.
+
 ## Exceptions
 
 In Wasm, exceptions consist of a *tag* and a *payload*.
@@ -818,6 +930,8 @@ The import reads as
 ```wat
 (import "__scalaJSHelpers" "JSTag" (tag $exception (param externref)))
 ```
+
+For no-JS module kinds, the tag is defined within the Wasm module, rather than being imported.
 
 Given the above, `Throw` and `TryCatch` have a straightforward implementation.
 

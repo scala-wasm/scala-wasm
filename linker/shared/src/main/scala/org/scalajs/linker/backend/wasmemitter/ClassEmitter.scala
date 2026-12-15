@@ -21,7 +21,7 @@ import org.scalajs.ir.Trees._
 import org.scalajs.ir.Types._
 import org.scalajs.ir.WellKnownNames._
 
-import org.scalajs.linker.interface.CheckedBehavior
+import org.scalajs.linker.interface.{CheckedBehavior, ModuleKind}
 import org.scalajs.linker.interface.unstable.RuntimeClassNameMapperImpl
 import org.scalajs.linker.standard.{CoreSpec, LinkedClass, LinkedGlobalInfo, LinkedTopLevelExport}
 
@@ -32,28 +32,46 @@ import org.scalajs.linker.backend.webassembly.{Instructions => wa}
 import org.scalajs.linker.backend.webassembly.{Modules => wamod}
 import org.scalajs.linker.backend.webassembly.{Identitities => wanme}
 import org.scalajs.linker.backend.webassembly.{Types => watpe}
-import org.scalajs.linker.backend.webassembly.component.Flatten
 
-import canonicalabi.ScalaJSToCABI
 import EmbeddedConstants._
 import SWasmGen._
 import VarGen._
+import SpecialNames._
 import TypeTransformer._
-import WasmContext._
-import _root_.org.scalajs.linker.backend.wasmemitter.canonicalabi.CABIToScalaJS
-import org.scalajs.linker.interface.ModuleKind
+import ClassInfo.ConcreteMethodInfo
 
 class ClassEmitter(coreSpec: CoreSpec) {
   import ClassEmitter._
   import coreSpec.semantics
 
-  def genClassDef(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
-    val classInfo = ctx.getClassInfo(clazz.className)
+  private val useCustomDescriptors = coreSpec.wasmFeatures.experimentalUseCustomDescriptors
 
-    if (classInfo.hasRuntimeTypeInfo && !(clazz.kind.isClass && clazz.hasDirectInstances)) {
-      // Gen typeData -- for concrete Scala classes, we do it as part of the vtable generation instead
-      val typeDataFieldValues = genTypeDataFieldValues(clazz, Nil)
-      genTypeDataGlobal(clazz.className, genTypeID.typeData, typeDataFieldValues, Nil, Nil)
+  def genClassType(clazz: LinkedClass)(implicit ctx: WasmMainRecTypeContext): Unit = {
+    val className = clazz.className
+    val classInfo = ctx.getClassInfo(className)
+
+    clazz.kind match {
+      case ClassKind.Class | ClassKind.ModuleClass =>
+        genScalaClassType(clazz, classInfo)
+      case ClassKind.HijackedClass =>
+        if (ctx.hijackedClassesWithBoxes.contains(className))
+          genScalaClassType(clazz, classInfo)
+      case ClassKind.WasmComponentResourceClass =>
+        genResourceStruct(clazz)
+      case ClassKind.Interface =>
+        genItableType(clazz, classInfo)
+      case ClassKind.JSClass | ClassKind.JSModuleClass | ClassKind.AbstractJSType |
+          ClassKind.NativeJSClass | ClassKind.NativeJSModuleClass =>
+    }
+  }
+
+  def genClassDef(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
+    val className = clazz.className
+    val classInfo = ctx.getClassInfo(className)
+
+    if (classInfo.jsPrototypeHolder.contains(className)) {
+      genJSPrototypeImport(classInfo)
+      genExportedMembers(classInfo, clazz)
     }
 
     // Declare static fields
@@ -79,28 +97,37 @@ class ClassEmitter(coreSpec: CoreSpec) {
     }
 
     if (coreSpec.moduleKind == ModuleKind.WasmComponent) {
-      for (member <- clazz.witNativeMembers) {
+      for (member <- clazz.witNativeMembers)
         canonicalabi.InteropEmitter.genComponentNativeInterop(clazz, member)
+    }
+
+    for (member <- clazz.topLevelImportDefs) {
+      member match {
+        case _: JSNativeMemberDef =>
+          ()
+        case member: WasmImportedMethodDef =>
+          genWasmImportedMethod(clazz, member)
       }
     }
 
-    // maybe better to Component Interface to be an another ClassKind?
-
     clazz.kind match {
       case ClassKind.Class | ClassKind.ModuleClass =>
-        genScalaClass(clazz)
-      case ClassKind.Interface =>
-        genInterface(clazz)
-      case ClassKind.JSClass | ClassKind.JSModuleClass =>
-        genJSClass(clazz)
+        genScalaClass(clazz, classInfo)
+      case ClassKind.HijackedClass =>
+        if (ctx.hijackedClassesWithBoxes.contains(className))
+          genScalaClass(clazz, classInfo)
+        else
+          genBareTypeDataIfRequired(clazz, classInfo)
       case ClassKind.WasmComponentResourceClass =>
-        genResourceStruct(clazz)
         if (clazz.hasInstanceTests && semantics.asInstanceOfs != CheckedBehavior.Unchecked)
           genResourceCastFunction(clazz)
-        genResourceVTable(clazz)
-      case ClassKind.HijackedClass | ClassKind.AbstractJSType | ClassKind.NativeJSClass |
-          ClassKind.NativeJSModuleClass =>
-        () // nothing to do
+        genResourceVTable(clazz, classInfo)
+      case ClassKind.Interface =>
+        genInterface(clazz, classInfo)
+      case ClassKind.JSClass | ClassKind.JSModuleClass =>
+        genJSClass(clazz, classInfo)
+      case ClassKind.AbstractJSType | ClassKind.NativeJSClass | ClassKind.NativeJSModuleClass =>
+        genBareTypeDataIfRequired(clazz, classInfo)
     }
   }
 
@@ -149,13 +176,46 @@ class ClassEmitter(coreSpec: CoreSpec) {
   def genTopLevelExport(topLevelExport: LinkedTopLevelExport)(
       implicit ctx: WasmContext): Unit = {
     topLevelExport.tree match {
-      case d: WitExportDef if !ctx.hasJSInterop =>
+      case d: WitExportDef =>
         canonicalabi.InteropEmitter.genWitExportDef(topLevelExport.owningClass, d)
       case d: TopLevelMethodExportDef =>
         genTopLevelExportSetter(topLevelExport.exportName)
         genTopLevelMethodExportDef(d)
+
+      case d: TopLevelWasmMethodExportDef =>
+        genWasmMethodExport(topLevelExport.owningClass, d)
+
       case _ =>
         genTopLevelExportSetter(topLevelExport.exportName)
+    }
+  }
+
+  private def genJSPrototypeImport(classInfo: ClassInfo)(
+      implicit ctx: WasmContext): Unit = {
+    val className = classInfo.name
+
+    ctx.moduleBuilder.addImport(
+      wamod.Import(
+        JSPrototypeFactoryModule,
+        className.nameString, // TODO Minify this
+        wamod.ImportDesc.Global(
+          genGlobalID.forJSPrototype(className),
+          makeDebugName(ns.JSPrototype, className),
+          isMutable = false,
+          watpe.RefType.extern
+        )
+      )
+    )
+  }
+
+  private def genExportedMembers(classInfo: ClassInfo, clazz: LinkedClass)(
+      implicit ctx: WasmContext): Unit = {
+
+    for (exportedMember <- clazz.exportedMembers) {
+      exportedMember match {
+        case exportedMember: JSMethodDef   => genJSMethodDef(classInfo, exportedMember)
+        case exportedMember: JSPropertyDef => genJSPropertyDef(classInfo, exportedMember)
+      }
     }
   }
 
@@ -214,18 +274,26 @@ class ClassEmitter(coreSpec: CoreSpec) {
     }
   }
 
-  private def genTypeDataFieldValues(clazz: LinkedClass,
+  private def genBareTypeDataIfRequired(clazz: LinkedClass, classInfo: ClassInfo)(
+      implicit ctx: WasmContext): Unit = {
+    if (classInfo.hasRuntimeTypeInfo) {
+      val typeDataFieldValues = genTypeDataFieldValues(clazz, classInfo, Nil)
+      genTypeDataGlobal(clazz.className, genTypeID.typeData, typeDataFieldValues, Nil, Nil)
+    }
+  }
+
+  private def genTypeDataFieldValues(clazz: LinkedClass, classInfo: ClassInfo,
       reflectiveProxies: List[ConcreteMethodInfo])(
       implicit ctx: WasmContext): List[wa.Instr] = {
     val className = clazz.className
-    val classInfo = ctx.getClassInfo(className)
 
-    val nameStr = runtimeClassNameOf(className)
-    val nameValue = if (ctx.hasJSInterop) {
-      ctx.stringPool.getConstantStringDataInstr(nameStr)
+    val jsPrototypeOpt = if (!useCustomDescriptors || !ctx.hasJSInterop) {
+      Nil
     } else {
-      ctx.stringPool.getConstantStringDataInstr(nameStr) :+
-      wa.RefNull(watpe.HeapType(genTypeID.wasmString))
+      List(classInfo.jsPrototypeHolder match {
+        case None         => wa.RefNull(watpe.HeapType.NoExtern)
+        case Some(holder) => wa.GlobalGet(genGlobalID.forJSPrototype(holder))
+      })
     }
 
     val kind = className match {
@@ -245,12 +313,10 @@ class ClassEmitter(coreSpec: CoreSpec) {
         import ClassKind._
 
         clazz.kind match {
-          case Class | ModuleClass | HijackedClass =>
+          case Class | ModuleClass | HijackedClass | WasmComponentResourceClass =>
             KindClass
           case Interface =>
             KindInterface
-          case WasmComponentResourceClass =>
-            KindClass // TODO
           case JSClass | JSModuleClass | AbstractJSType | NativeJSClass | NativeJSModuleClass =>
             if (clazz.superClass.isDefined)
               KindJSTypeWithSuperClass
@@ -315,8 +381,12 @@ class ClassEmitter(coreSpec: CoreSpec) {
     }
 
     (
-      // name
-      nameValue :::
+      (
+        // jsPrototype, only with custom descriptors
+        jsPrototypeOpt :::
+          // name
+          ctx.stringPool.getConstantStringDataForTypeData(runtimeClassNameOf(className))
+      ) :::
         List(
           // kind
           wa.I32Const(kind),
@@ -328,11 +398,11 @@ class ClassEmitter(coreSpec: CoreSpec) {
         ) :::
         List(
           // componentType - always `null` since this method is not used for array types
-          wa.RefNull(watpe.HeapType(genTypeID.typeData)),
+          wa.RefNull(watpe.HeapType.None),
           // the classOf instance - initially `null`; filled in by the `createClassOf` helper
-          wa.RefNull(watpe.HeapType(genTypeID.ClassStruct)),
+          wa.RefNull(watpe.HeapType.None),
           // arrayOf, the typeData of an array of this type - initially `null`; filled in by `specificArrayTypeData`
-          wa.RefNull(watpe.HeapType(genTypeID.ObjectVTable)),
+          wa.RefNull(watpe.HeapType.None),
           // clonefFunction - will be invoked from `clone()` method invokaion on the class
           cloneFunction,
           // isJSClassInstance - invoked from the `isInstance()` helper for JS types
@@ -363,20 +433,255 @@ class ClassEmitter(coreSpec: CoreSpec) {
         genGlobalID.forVTable(className),
         makeDebugName(ns.TypeData, className),
         isMutable = false,
-        watpe.RefType(typeDataTypeID),
+        watpe.RefType(watpe.HeapType(typeDataTypeID, exact = useCustomDescriptors)),
         wa.Expr(instrs)
       )
     )
   }
 
-  /** Generates a Scala class or module class. */
-  private def genScalaClass(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
+  /** Generates struct type definition for a component resource class.
+   *
+   *  Resource structs wrap an i32 handle with vtable and idHashCode fields.
+   *  The idHashCode field is kept for being subtype of ObjectStruct,
+   *  but the custom hashCode method returns the handle value instead.
+   *  struct { vtable: ref ObjectVTable, idHashCode: i32, handle: i32 }
+   */
+  private def genResourceStruct(clazz: LinkedClass)(implicit ctx: WasmMainRecTypeContext): Unit = {
+    val className = clazz.className
+    val structTypeID = genTypeID.forClass(className)
+
+    val vtableField = watpe.StructField(
+      genFieldID.objStruct.vtable,
+      OriginalName(genFieldID.objStruct.vtable.toString()),
+      watpe.RefType(genTypeID.ObjectVTable),
+      isMutable = false
+    )
+
+    val idHashCodeField = {
+      watpe.StructField(
+        genFieldID.objStruct.idHashCode,
+        OriginalName(genFieldID.objStruct.idHashCode.toString()),
+        watpe.Int32,
+        isMutable = true
+      )
+    }
+
+    val handleField = watpe.StructField(
+      genFieldID.handle,
+      OriginalName(genFieldID.handle.toString()),
+      watpe.Int32,
+      isMutable = false
+    )
+    val fields = List(vtableField, idHashCodeField, handleField)
+
+    ctx.mainRecType.addSubType(
+      watpe.SubType(
+        structTypeID,
+        OriginalName(className.nameString),
+        isFinal = true,
+        superType = Some(genTypeID.ObjectStruct),
+        describes = None,
+        descriptor = None,
+        watpe.StructType(fields)
+      )
+    )
+  }
+
+  /** Generates vtable for a component resource class.
+   *
+   *  Resource vtables reuse Object's vtable type and contain TypeData with the
+   *  resource name (e.g., "resource<ClassName>") and all Object methods.
+   */
+  private def genResourceVTable(clazz: LinkedClass, classInfo: ClassInfo)(
+      implicit ctx: WasmContext): Unit = {
+    assert(clazz.kind == ClassKind.WasmComponentResourceClass)
+    val className = clazz.className
+    val vtableTypeID = genTypeID.ObjectVTable
+    val objectClassInfo = ctx.getClassInfo(ObjectClass)
+
+    // Generate custom hashCode and equals methods for this resource
+    genResourceHashCode(className)
+    genResourceEquals(className)
+
+    val itableSlots = ClassEmitter.genItableSlots(objectClassInfo, Nil)
+
+    val vtableSlots = objectClassInfo.tableEntries.map { methodName =>
+      val functionID = {
+        if (methodName == MethodName("hashCode", Nil, IntRef))
+          genFunctionID.forTableEntry(className, methodName)
+        else if (methodName == MethodName("equals", List(ObjectRef), BooleanRef))
+          genFunctionID.forTableEntry(className, methodName)
+        else
+          objectClassInfo.resolvedMethodInfos(methodName).tableEntryID
+      }
+      ctx.refFuncWithDeclaration(functionID)
+    }
+
+    val typeData = genTypeDataFieldValues(clazz, classInfo, Nil)
+    genTypeDataGlobal(className, vtableTypeID, typeData, itableSlots, vtableSlots)
+  }
+
+  /** Generates the asInstance cast function for a resource type.
+   *
+   *  This function casts from anyref to the resource struct type.
+   *  It's used when Result/Option type erasure causes resource types to be stored as anyref.
+   */
+  private def genResourceCastFunction(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
+    val className = clazz.className
+    val resourceStructType = watpe.RefType.nullable(genTypeID.forClass(className))
+
+    val fb = new FunctionBuilder(
+      ctx.moduleBuilder,
+      genFunctionID.asInstance(ClassType(className, nullable = true, exact = false)),
+      makeDebugName(ns.AsInstance, className),
+      clazz.pos
+    )
+    val objParam = fb.addParam("obj", watpe.RefType.anyref)
+    fb.setResultType(resourceStructType)
+
+    fb.block() { successLabel =>
+      fb += wa.LocalGet(objParam)
+      fb += wa.BrOnNull(successLabel)
+
+      fb += wa.RefTest(resourceStructType.toNonNullable)
+      fb += wa.BrIf(successLabel)
+
+      fb += wa.LocalGet(objParam)
+      fb += wa.GlobalGet(genGlobalID.forVTable(className))
+      fb += wa.Call(genFunctionID.classCastException)
+      fb += wa.Unreachable
+    }
+
+    fb += wa.LocalGet(objParam)
+    if (resourceStructType != watpe.RefType.anyref)
+      fb += wa.RefCast(resourceStructType)
+
+    fb.buildAndAddToModule()
+  }
+
+  private def genScalaClassType(clazz: LinkedClass, classInfo: ClassInfo)(
+      implicit ctx: WasmMainRecTypeContext): Unit = {
+
     val className = clazz.name.name
-    val typeRef = ClassRef(className)
-    val classInfo = ctx.getClassInfo(className)
+    val vtableTypeID = genTypeID.forVTable(className)
+
+    // Declare the struct type for the class
+    val vtableFieldOpt: List[watpe.StructField] = if (useCustomDescriptors) {
+      Nil
+    } else {
+      List(
+        watpe.StructField(
+          genFieldID.objStruct.vtable,
+          vtableOriginalName,
+          watpe.RefType(vtableTypeID),
+          isMutable = false
+        )
+      )
+    }
+    val idHashCodeFieldOpt = if (ctx.hasJSInterop) {
+      Nil
+    } else {
+      watpe.StructField(
+        genFieldID.objStruct.idHashCode,
+        OriginalName(genFieldID.objStruct.idHashCode.toString()),
+        watpe.Int32,
+        isMutable = true
+      ) :: Nil
+    }
+    val fields = classInfo.allFieldDefs.map { field =>
+      watpe.StructField(
+        genFieldID.forClassInstanceField(field.name.name),
+        makeDebugName(ns.InstanceField, field.name.name),
+        transformFieldType(field.ftpe),
+        isMutable = true // initialized by the constructors, so always mutable at the Wasm level
+      )
+    }
+    val magicFields = if (className == ClassClass) {
+      // Inject the magic `data` field
+      watpe.StructField(
+        genFieldID.classData,
+        OriginalName("data"),
+        watpe.RefType(genTypeID.typeData),
+        isMutable = false
+      ) :: Nil
+    } else if (ctx.hijackedClassesWithBoxes.contains(className)) {
+      // Inject the magic fields storing the boxed value
+      className match {
+        case BoxedUnitClass =>
+          Nil
+        case BoxedStringClass =>
+          List(
+            watpe.StructField(
+              genFieldID.wasmString.chars,
+              OriginalName(genFieldID.wasmString.chars.toString()),
+              watpe.RefType(genTypeID.i16Array),
+              isMutable = true
+            ),
+            watpe.StructField(
+              genFieldID.wasmString.length,
+              OriginalName(genFieldID.wasmString.length.toString()),
+              watpe.Int32,
+              isMutable = false
+            ),
+            watpe.StructField(
+              genFieldID.wasmString.left,
+              OriginalName(genFieldID.wasmString.left.toString()),
+              watpe.RefType.nullable(genTypeID.StringStruct),
+              isMutable = true
+            )
+          )
+        case _ =>
+          watpe.StructField(
+            genFieldID.boxValue,
+            OriginalName("value"),
+            transformPrimType(BoxedClassToPrimType(className)),
+            isMutable = false
+          ) :: Nil
+      }
+    } else {
+      Nil
+    }
+    val structTypeID = genTypeID.forClass(className)
+    val superType = clazz.superClass match {
+      case Some(s) => Some(genTypeID.forClass(s.name))
+      case None    => if (useCustomDescriptors) Some(genTypeID.typeDataDescribed) else None
+    }
+    val structType =
+      watpe.StructType(vtableFieldOpt ::: idHashCodeFieldOpt ::: fields ::: magicFields)
+    val subType = watpe.SubType(
+      structTypeID,
+      makeDebugName(ns.ClassInstance, className),
+      isFinal = false,
+      superType,
+      describes = None,
+      descriptor = if (useCustomDescriptors) Some(vtableTypeID) else None,
+      structType
+    )
+    ctx.mainRecType.addSubType(subType)
 
     // generate vtable type, this should be done for both abstract and concrete classes
-    val vtableTypeID = genVTableType(clazz, classInfo)
+    val vtableSuperType = clazz.superClass match {
+      case None    => genTypeID.typeData
+      case Some(s) => genTypeID.forVTable(s.name)
+    }
+    ctx.mainRecType.addSubType(watpe.SubType(
+      genTypeID.forVTable(className),
+      makeDebugName(ns.VTable, className),
+      isFinal = false,
+      Some(vtableSuperType),
+      describes = if (useCustomDescriptors) Some(genTypeID.forClass(className)) else None,
+      descriptor = None,
+      watpe.StructType(genVTableTypeFields(classInfo))
+    ))
+  }
+
+  /** Generates a Scala class or module class. */
+  private def genScalaClass(clazz: LinkedClass, classInfo: ClassInfo)(
+      implicit ctx: WasmContext): Unit = {
+
+    val className = clazz.name.name
+
+    val vtableTypeID = genTypeID.forVTable(className)
 
     val isAbstractClass = !clazz.hasDirectInstances
 
@@ -385,79 +690,33 @@ class ClassEmitter(coreSpec: CoreSpec) {
       // Generate an actual vtable, which we integrate into the typeData
       val reflectiveProxies =
         classInfo.resolvedMethodInfos.valuesIterator.filter(_.methodName.isReflectiveProxy).toList
-      val typeDataFieldValues = genTypeDataFieldValues(clazz, reflectiveProxies)
+      val typeDataFieldValues = genTypeDataFieldValues(clazz, classInfo, reflectiveProxies)
       val itableSlots = genItableSlots(classInfo, clazz.ancestors)
       val vtableElems = classInfo.tableEntries.map { methodName =>
         wa.RefFunc(classInfo.resolvedMethodInfos(methodName).tableEntryID)
       }
       genTypeDataGlobal(className, vtableTypeID, typeDataFieldValues, itableSlots, vtableElems)
-    }
-
-    // Declare the struct type for the class
-    val vtableField = watpe.StructField(
-      genFieldID.objStruct.vtable,
-      vtableOriginalName,
-      watpe.RefType(vtableTypeID),
-      isMutable = false
-    )
-    val idHashCodeField = if (ctx.hasJSInterop) {
-      None
     } else {
-      Some(watpe.StructField(
-        genFieldID.objStruct.idHashCode,
-        OriginalName(genFieldID.objStruct.idHashCode.toString()),
-        watpe.Int32,
-        isMutable = true
-      ))
+      genBareTypeDataIfRequired(clazz, classInfo)
     }
-
-    val fields = idHashCodeField.toList ::: classInfo.allFieldDefs.map { field =>
-      watpe.StructField(
-        genFieldID.forClassInstanceField(field.name.name),
-        makeDebugName(ns.InstanceField, field.name.name),
-        transformFieldType(field.ftpe),
-        isMutable = true // initialized by the constructors, so always mutable at the Wasm level
-      )
-    }
-    val jlClassDataField = if (className == ClassClass) {
-      // Inject the magic `data` field
-      watpe.StructField(
-        genFieldID.classData,
-        OriginalName("data"),
-        watpe.RefType(genTypeID.typeData),
-        isMutable = false
-      ) :: Nil
-    } else {
-      Nil
-    }
-    val structTypeID = genTypeID.forClass(className)
-    val superType = clazz.superClass.map(s => genTypeID.forClass(s.name))
-    val structType = watpe.StructType(vtableField :: fields ::: jlClassDataField)
-    val subType = watpe.SubType(
-      structTypeID,
-      makeDebugName(ns.ClassInstance, className),
-      isFinal = false,
-      superType,
-      structType
-    )
-    ctx.mainRecType.addSubType(subType)
 
     // Define the `new` function and possibly the `clone` function, unless the class is abstract
-    if (!isAbstractClass) {
-      genNewDefaultFunc(clazz)
+    if (!isAbstractClass && clazz.kind != ClassKind.HijackedClass) {
+      genNewDefaultFunc(clazz, classInfo)
       if (clazz.ancestors.contains(CloneableClass))
-        genCloneFunction(clazz)
+        genCloneFunction(clazz, classInfo)
     }
 
     // Generate cast functions
     if (clazz.hasInstanceTests && semantics.asInstanceOfs != CheckedBehavior.Unchecked) {
-      if (className != ObjectClass)
+      if (className != ObjectClass && clazz.kind != ClassKind.HijackedClass)
         genClassCastFunction(clazz)
     }
 
     // Generate the module accessor
     if (clazz.kind == ClassKind.ModuleClass && clazz.hasInstances) {
-      val heapType = watpe.HeapType(genTypeID.forClass(clazz.className))
+      val heapType =
+        watpe.HeapType(genTypeID.forClass(clazz.className), exact = useCustomDescriptors)
 
       // global instance
       val global = wamod.Global(
@@ -465,7 +724,7 @@ class ClassEmitter(coreSpec: CoreSpec) {
         makeDebugName(ns.ModuleInstance, className),
         isMutable = true,
         watpe.RefType.nullable(heapType),
-        wa.Expr(List(wa.RefNull(heapType)))
+        wa.Expr(List(wa.RefNull(watpe.HeapType.None)))
       )
       ctx.addGlobal(global)
 
@@ -484,39 +743,102 @@ class ClassEmitter(coreSpec: CoreSpec) {
     }
   }
 
-  /** Generates the array classes.
+  /* Generate the array classes.
    *
-   *  - struct types for instances (with a unique `ObjectArray` for all
-   *    reference array types),
-   *  - vtable globals for the primitive array types and `jl.Object[]`.
+   * - struct types for instances (with a unique `ObjectArray` for all
+   *   reference array types),
+   * - vtable globals for the primitive array types and `jl.Object[]`,
+   * - with custom descriptors: vtable types (with a unique
+   *  `ObjectArrayVTable` for all reference array types).
    *
-   *  The vtables for other reference types (so-called specific array types)
-   *  are dynamically created at run-time by the `specificArrayTypeData`
-   *  helper.
+   * The vtables for other reference types (so-called specific array types)
+   * are dynamically created at run-time by the `specificArrayTypeData`
+   * helper.
    *
-   *  There are no vtable *types* for array classes. They share the vtable type
-   *  of `jl.Object`.
+   * Unless we are using custom descriptors, there are no vtable *types* for
+   * array classes. They share the vtable type of `jl.Object`.
+   *
+   * With custom descriptors, they need their vtable types, since described
+   * and descriptor types must be 1-1.
    */
-  def genArrayClasses()(implicit ctx: WasmContext): Unit = {
-    // The vtable type is always the same as j.l.Object
-    val vtableTypeID = genTypeID.ObjectVTable
-    val vtableField = watpe.StructField(
-      genFieldID.objStruct.vtable,
-      OriginalName(genFieldID.objStruct.vtable.toString()),
-      watpe.RefType(vtableTypeID),
-      isMutable = false
-    )
 
-    val idHashCodeFieldOpt = if (!ctx.hasJSInterop) {
-      Some(watpe.StructField(
-        genFieldID.objStruct.idHashCode,
-        OriginalName(genFieldID.objStruct.idHashCode.toString()),
-        watpe.Int32,
-        isMutable = true
-      ))
+  def genArrayClassTypes()(implicit ctx: WasmMainRecTypeContext): Unit = {
+    val objectClassInfo = ctx.getClassInfo(ObjectClass)
+
+    val vtableFieldOpt: List[watpe.StructField] = if (useCustomDescriptors) {
+      Nil
     } else {
-      None
+      List(
+        watpe.StructField(
+          genFieldID.objStruct.vtable,
+          OriginalName(genFieldID.objStruct.vtable.toString()),
+          watpe.RefType(genTypeID.ObjectVTable), // The vtable type is always the same as j.l.Object
+          isMutable = false
+        )
+      )
     }
+
+    for (baseTypeRef <- CoreWasmLib.arrayBaseRefs) {
+      val arrayTypeRef = ArrayTypeRef(baseTypeRef, 1)
+      val structTypeID = genTypeID.forArrayClass(arrayTypeRef)
+      val underlyingArrayTypeID = genTypeID.underlyingOf(arrayTypeRef)
+
+      val vtableTypeID =
+        if (useCustomDescriptors) genTypeID.forArrayClassVTable(arrayTypeRef)
+        else genTypeID.ObjectVTable
+
+      // Struct type for the class
+
+      val underlyingArrayField = watpe.StructField(
+        genFieldID.objStruct.arrayUnderlying,
+        OriginalName(genFieldID.objStruct.arrayUnderlying.toString()),
+        watpe.RefType(underlyingArrayTypeID),
+        isMutable = false
+      )
+
+      val idHashCodeFieldOpt = if (ctx.hasJSInterop) {
+        Nil
+      } else {
+        watpe.StructField(
+          genFieldID.objStruct.idHashCode,
+          OriginalName(genFieldID.objStruct.idHashCode.toString()),
+          watpe.Int32,
+          isMutable = true
+        ) :: Nil
+      }
+
+      ctx.mainRecType.addSubType(
+        watpe.SubType(
+          structTypeID,
+          OriginalName(structTypeID.toString()),
+          isFinal = true,
+          superType = Some(genTypeID.ObjectStruct),
+          describes = None,
+          descriptor = if (useCustomDescriptors) Some(vtableTypeID) else None,
+          watpe.StructType(vtableFieldOpt ::: idHashCodeFieldOpt ::: underlyingArrayField :: Nil)
+        )
+      )
+
+      // vtable type (only with custom descriptors)
+
+      if (useCustomDescriptors) {
+        ctx.mainRecType.addSubType(
+          watpe.SubType(
+            vtableTypeID,
+            makeDebugName(ns.ArrayVTable, baseTypeRef),
+            isFinal = true,
+            Some(genTypeID.ObjectVTable),
+            describes = Some(structTypeID),
+            descriptor = None,
+            watpe.StructType(genVTableTypeFields(objectClassInfo))
+          )
+        )
+      }
+    }
+  }
+
+  def genArrayClassDefs()(implicit ctx: WasmContext): Unit = {
+    val objectClassInfo = ctx.getClassInfo(ObjectClass)
 
     /* Array classes extend Cloneable, Serializable and Object.
      * Filter out the ones that do not have run-time type info at all, as
@@ -533,7 +855,6 @@ class ClassEmitter(coreSpec: CoreSpec) {
     }
 
     // itable and vtable slots
-    val objectClassInfo = ctx.getClassInfo(ObjectClass)
     val itableSlots =
       ClassEmitter.genItableSlots(objectClassInfo, List(SerializableClass, CloneableClass))
     val vtableSlots = objectClassInfo.tableEntries.map { methodName =>
@@ -546,30 +867,9 @@ class ClassEmitter(coreSpec: CoreSpec) {
       val structTypeID = genTypeID.forArrayClass(arrayTypeRef)
       val underlyingArrayTypeID = genTypeID.underlyingOf(arrayTypeRef)
 
-      // Struct type for the class
-
-      val underlyingArrayField = watpe.StructField(
-        genFieldID.objStruct.arrayUnderlying,
-        OriginalName(genFieldID.objStruct.arrayUnderlying.toString()),
-        watpe.RefType(underlyingArrayTypeID),
-        isMutable = false
-      )
-
-      val fields = idHashCodeFieldOpt match {
-        case Some(idHashCodeField) =>
-          List(vtableField, idHashCodeField, underlyingArrayField)
-        case None =>
-          List(vtableField, underlyingArrayField)
-      }
-      ctx.mainRecType.addSubType(
-        watpe.SubType(
-          structTypeID,
-          OriginalName(structTypeID.toString()),
-          isFinal = true,
-          superType = Some(genTypeID.ObjectStruct),
-          watpe.StructType(fields)
-        )
-      )
+      val vtableTypeID =
+        if (useCustomDescriptors) genTypeID.forArrayClassVTable(arrayTypeRef)
+        else genTypeID.ObjectVTable
 
       // vtable global
 
@@ -579,49 +879,48 @@ class ClassEmitter(coreSpec: CoreSpec) {
         case baseTypeRef: PrimRef => "[" + baseTypeRef.charCode.toString()
         case ClassRef(className)  => "[L" + runtimeClassNameOf(className) + ";"
       }
-      val nameValue = if (ctx.hasJSInterop) {
-        ctx.stringPool.getConstantStringDataInstr(nameStr)
-      } else {
-        ctx.stringPool.getConstantStringDataInstr(nameStr) :+
-        wa.RefNull(watpe.HeapType(genTypeID.wasmString))
+
+      val vtableInit: List[wa.Instr] = {
+        (
+          if (!useCustomDescriptors || !ctx.hasJSInterop) Nil
+          else List(wa.GlobalGet(genGlobalID.forJSPrototype(ObjectClass)))
+        ) ::: (
+          ctx.stringPool.getConstantStringDataForTypeData(nameStr) // name
+        ) ::: List(
+          wa.I32Const(KindArray), // kind = KindArray
+          wa.I32Const(0) // specialInstanceTypes = 0
+        ) ::: (
+          strictAncestorsTypeData // strictAncestors
+        ) ::: List(
+          wa.GlobalGet(genGlobalID.forVTable(baseTypeRef)), // componentType
+          wa.RefNull(watpe.HeapType.None), // classOf
+          wa.RefNull(watpe.HeapType.None), // arrayOf
+          wa.RefFunc(genFunctionID.cloneArray(baseTypeRef)), // clone
+          wa.RefNull(watpe.HeapType.NoFunc), // isJSClassInstance
+
+          // reflectiveProxies, empty since all methods of array classes exist in jl.Object
+          wa.ArrayNewFixed(genTypeID.reflectiveProxies, 0)
+        ) ::: (
+          itableAndVTableSlots
+        ) ::: List(
+          wa.StructNew(vtableTypeID)
+        )
       }
-
-      val vtableInit: List[wa.Instr] = nameValue ::: List( // name
-        wa.I32Const(KindArray), // kind = KindArray
-        wa.I32Const(0) // specialInstanceTypes = 0
-      ) ::: (
-        strictAncestorsTypeData // strictAncestors
-      ) ::: List(
-        wa.GlobalGet(genGlobalID.forVTable(baseTypeRef)), // componentType
-        wa.RefNull(watpe.HeapType.None), // classOf
-        wa.RefNull(watpe.HeapType.None), // arrayOf
-        wa.RefFunc(genFunctionID.cloneArray(baseTypeRef)), // clone
-        wa.RefNull(watpe.HeapType.NoFunc), // isJSClassInstance
-
-        // reflectiveProxies, empty since all methods of array classes exist in jl.Object
-        wa.ArrayNewFixed(genTypeID.reflectiveProxies, 0)
-      ) ::: (
-        itableAndVTableSlots
-      ) ::: List(
-        wa.StructNew(genTypeID.ObjectVTable)
-      )
 
       ctx.addGlobal(
         wamod.Global(
           vtableGlobalID,
           makeDebugName(ns.ArrayTypeData, baseTypeRef),
           isMutable = false,
-          watpe.RefType(vtableTypeID),
+          watpe.RefType(watpe.HeapType(vtableTypeID, exact = useCustomDescriptors)),
           wa.Expr(vtableInit)
         )
       )
     }
   }
 
-  private def genVTableType(clazz: LinkedClass, classInfo: ClassInfo)(
-      implicit ctx: WasmContext): wanme.TypeID = {
-    val className = classInfo.name
-    val typeID = genTypeID.forVTable(className)
+  private def genVTableTypeFields(classInfo: ClassInfo)(
+      implicit ctx: WasmMainRecTypeContext): List[watpe.StructField] = {
     val itableSlotFields = (0 until ctx.itablesLength).map { i =>
       watpe.StructField(
         genFieldID.vtableStruct.itableSlot(i),
@@ -630,31 +929,15 @@ class ClassEmitter(coreSpec: CoreSpec) {
         isMutable = false
       )
     }.toList
-    val vtableFields = {
-      classInfo.tableEntries.map { methodName =>
-        watpe.StructField(
-          genFieldID.forMethodTableEntry(methodName),
-          makeDebugName(ns.TableEntry, className, methodName),
-          watpe.RefType(ctx.tableFunctionType(methodName)),
-          isMutable = false
-        )
-      }
+    val vtableFields = classInfo.tableEntries.map { methodName =>
+      watpe.StructField(
+        genFieldID.forMethodTableEntry(methodName),
+        makeDebugName(ns.TableEntry, classInfo.name, methodName),
+        watpe.RefType(ctx.tableFunctionType(methodName)),
+        isMutable = false
+      )
     }
-    val superType = clazz.superClass match {
-      case None    => genTypeID.typeData
-      case Some(s) => genTypeID.forVTable(s.name)
-    }
-    val structType =
-      watpe.StructType(ctx.coreLib.typeDataStructFields ::: itableSlotFields ::: vtableFields)
-    val subType = watpe.SubType(
-      typeID,
-      makeDebugName(ns.VTable, className),
-      isFinal = false,
-      Some(superType),
-      structType
-    )
-    ctx.mainRecType.addSubType(subType)
-    typeID
+    ctx.coreLib.typeDataStructFields ::: itableSlotFields ::: vtableFields
   }
 
   /** Generate type inclusion test for interfaces.
@@ -662,12 +945,11 @@ class ClassEmitter(coreSpec: CoreSpec) {
    *  The expression `isInstanceOf[<interface>]` will be compiled to a CALL to the function
    *  generated by this method.
    */
-  private def genInterfaceInstanceTest(clazz: LinkedClass)(
+  private def genInterfaceInstanceTest(clazz: LinkedClass, classInfo: ClassInfo)(
       implicit ctx: WasmContext): Unit = {
     assert(clazz.kind == ClassKind.Interface)
 
     val className = clazz.className
-    val classInfo = ctx.getClassInfo(className)
 
     val fb = new FunctionBuilder(
       ctx.moduleBuilder,
@@ -696,7 +978,7 @@ class ClassEmitter(coreSpec: CoreSpec) {
         /* Test whether the itable at the target interface's slot is indeed an
          * instance of that interface's itable struct type.
          */
-        fb += wa.StructGet(genTypeID.ObjectStruct, genFieldID.objStruct.vtable)
+        fb += ctx.getVTableInstr(genTypeID.ObjectStruct)
         fb += wa.StructGet(
           genTypeID.ObjectVTable,
           genFieldID.vtableStruct.itableSlot(classInfo.itableIdx)
@@ -705,7 +987,7 @@ class ClassEmitter(coreSpec: CoreSpec) {
         fb += wa.Return
       } // test fail
 
-      if (classInfo.isAncestorOfHijackedClass) {
+      if (ctx.hasJSInterop && classInfo.isAncestorOfHijackedClass) {
         /* It could be a hijacked class instance that implements this interface.
          * Test whether `jsValueType(expr)` is in the `specialInstanceTypes` bitset.
          * In other words, return `((1 << jsValueType(expr)) & specialInstanceTypes) != 0`.
@@ -730,10 +1012,7 @@ class ClassEmitter(coreSpec: CoreSpec) {
           // Load 1 << jsValueType(expr)
           fb += wa.I32Const(1)
           fb += wa.LocalGet(exprNonNullLocal)
-          if (ctx.hasJSInterop)
-            fb += wa.Call(genFunctionID.jsValueType)
-          else
-            fb += wa.Call(genFunctionID.scalaValueType)
+          fb += wa.Call(genFunctionID.jsValueType)
           fb += wa.I32Shl
 
           // return (... & specialInstanceTypes) != 0
@@ -745,6 +1024,18 @@ class ClassEmitter(coreSpec: CoreSpec) {
         }
 
         fb += wa.I32Const(0) // false
+      } else if (!ctx.hasJSInterop && classInfo.isAncestorOfHijackedClass) {
+        // Without JS interop only i31ref needs special handling
+
+        val NumberFlag = 1 << JSValueTypeNumber
+        val isAncestorOfDouble = (classInfo.specialInstanceTypes & NumberFlag) != 0
+
+        if (isAncestorOfDouble) {
+          fb += wa.RefTest(watpe.RefType.i31)
+        } else {
+          fb += wa.Drop
+          fb += wa.I32Const(0)
+        }
       } else {
         fb += wa.Drop
         fb += wa.I32Const(0) // false
@@ -788,7 +1079,7 @@ class ClassEmitter(coreSpec: CoreSpec) {
       fb += wa.LocalGet(objParam)
       fb += wa.GlobalGet(genGlobalID.forVTable(className))
       fb += wa.Call(genFunctionID.classCastException)
-      SWasmGen.genForwardThrowAlwaysAsReturn(fb, List(wa.RefNull(watpe.HeapType.None)))
+      fb += wa.Unreachable
     }
 
     fb += wa.LocalGet(objParam)
@@ -798,9 +1089,10 @@ class ClassEmitter(coreSpec: CoreSpec) {
     fb.buildAndAddToModule()
   }
 
-  private def genNewDefaultFunc(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
+  private def genNewDefaultFunc(clazz: LinkedClass, classInfo: ClassInfo)(
+      implicit ctx: WasmContext): Unit = {
+
     val className = clazz.name.name
-    val classInfo = ctx.getClassInfo(className)
     assert(clazz.hasDirectInstances)
 
     val structTypeID = genTypeID.forClass(className)
@@ -813,20 +1105,27 @@ class ClassEmitter(coreSpec: CoreSpec) {
     val dataParamOpt =
       if (className == ClassClass) Some(fb.addParam("data", watpe.RefType(genTypeID.typeData)))
       else None
-    fb.setResultType(watpe.RefType(structTypeID))
+    fb.setResultType(watpe.RefType(watpe.HeapType(structTypeID, exact = useCustomDescriptors)))
 
-    fb += wa.GlobalGet(genGlobalID.forVTable(className))
-
-    // idHashCode
-    if (!ctx.hasJSInterop)
-      fb += wa.I32Const(0)
-
-    classInfo.allFieldDefs.foreach { f =>
-      fb += genZeroOf(f.ftpe)
+    if (useCustomDescriptors && dataParamOpt.isEmpty &&
+        !classInfo.allFieldDefs.exists(f => hasNonDefaultZero(f.ftpe))) {
+      // We can use a straightforward struct.new_default_desc
+      fb += wa.GlobalGet(genGlobalID.forVTable(className))
+      fb += wa.StructNewDefaultDesc(structTypeID)
+    } else {
+      // We need to explicitly list all the fields' zero values
+      genStructNewWithVTable(fb, structTypeID) {
+        fb += wa.GlobalGet(genGlobalID.forVTable(className))
+      } {
+        if (!ctx.hasJSInterop)
+          fb += wa.I32Const(0) // idHashCode
+        classInfo.allFieldDefs.foreach { f =>
+          fb += genZeroOf(f.ftpe)
+        }
+        for (dataParam <- dataParamOpt)
+          fb += wa.LocalGet(dataParam)
+      }
     }
-    for (dataParam <- dataParamOpt)
-      fb += wa.LocalGet(dataParam)
-    fb += wa.StructNew(structTypeID)
 
     fb.buildAndAddToModule()
   }
@@ -838,9 +1137,10 @@ class ClassEmitter(coreSpec: CoreSpec) {
    *  resides in the vtable of the class), and will be invoked for a `Clone` IR tree on
    *  the class instance.
    */
-  private def genCloneFunction(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
+  private def genCloneFunction(clazz: LinkedClass, classInfo: ClassInfo)(
+      implicit ctx: WasmContext): Unit = {
+
     val className = clazz.className
-    val info = ctx.getClassInfo(className)
 
     val fb = new FunctionBuilder(
       ctx.moduleBuilder,
@@ -862,21 +1162,18 @@ class ClassEmitter(coreSpec: CoreSpec) {
     fb += wa.RefCast(structRefType)
     fb += wa.LocalSet(fromTypedLocal)
 
-    // Push the vtable on the stack
-    fb += wa.GlobalGet(genGlobalID.forVTable(className))
+    genStructNewWithVTable(fb, structTypeID) {
+      fb += wa.GlobalGet(genGlobalID.forVTable(className))
+    } {
+      if (!ctx.hasJSInterop)
+        fb += wa.I32Const(0) // idHashCode
 
-    // idHashCode
-    if (!ctx.hasJSInterop)
-      fb += wa.I32Const(0)
-
-    // Push every field of `fromTyped` on the stack
-    info.allFieldDefs.foreach { field =>
-      fb += wa.LocalGet(fromTypedLocal)
-      fb += wa.StructGet(structTypeID, genFieldID.forClassInstanceField(field.name.name))
+      // Push every field of `fromTyped` on the stack
+      classInfo.allFieldDefs.foreach { field =>
+        fb += wa.LocalGet(fromTypedLocal)
+        fb += wa.StructGet(structTypeID, genFieldID.forClassInstanceField(field.name.name))
+      }
     }
-
-    // Create the result
-    fb += wa.StructNew(structTypeID)
 
     fb.buildAndAddToModule()
   }
@@ -900,35 +1197,37 @@ class ClassEmitter(coreSpec: CoreSpec) {
     val objParam = fb.addParam("obj", watpe.RefType.anyref)
     fb.setResultType(resultType)
 
-    fb.block() { successLabel =>
+    fb.block(resultType) { successLabel =>
       fb += wa.LocalGet(objParam)
-      fb += wa.BrOnNull(successLabel)
 
-      if (className == SpecialNames.JLNumberClass) {
+      if (className == JLNumberClass) {
         /* jl.Number is special, because it is the only non-Object *class*
          * that is an  ancestor of a hijacked class.
          */
-        fb += wa.RefTest(watpe.RefType(genTypeID.forClass(SpecialNames.JLNumberClass)))
-        fb += wa.BrIf(successLabel)
+        fb += wa.BrOnCast(successLabel, watpe.RefType.anyref,
+            watpe.RefType.nullable(genTypeID.forClass(JLNumberClass)))
 
-        fb += wa.LocalGet(objParam)
-        fb += wa.Call(genFunctionID.typeTest(DoubleRef))
-        fb += wa.BrIf(successLabel)
+        /* The `obj` still on the stack will be used for:
+         * a) the result in the true case
+         * b) consistency with non-Number in the false case
+         */
+
+        if (ctx.hasJSInterop) {
+          fb += wa.LocalGet(objParam)
+          fb += wa.Call(genFunctionID.typeTest(DoubleRef))
+          fb += wa.BrIf(successLabel)
+        } else {
+          fb += wa.BrOnCast(successLabel, watpe.RefType.anyref, watpe.RefType.i31)
+        }
       } else {
-        fb += wa.RefTest(resultType.toNonNullable)
-        fb += wa.BrIf(successLabel)
+        fb += wa.BrOnCast(successLabel, watpe.RefType.anyref, resultType)
       }
 
-      // If we get here, it's a CCE.
-      fb += wa.LocalGet(objParam)
+      // If we get here, it's a CCE -- `obj` is still on the stack
       fb += wa.GlobalGet(genGlobalID.forVTable(className))
       fb += wa.Call(genFunctionID.classCastException)
-      SWasmGen.genForwardThrowAlwaysAsReturn(fb, List(wa.RefNull(watpe.HeapType.None)))
+      fb += wa.Unreachable
     }
-
-    fb += wa.LocalGet(objParam)
-    if (resultType != watpe.RefType.anyref)
-      fb += wa.RefCast(resultType)
 
     fb.buildAndAddToModule()
   }
@@ -940,7 +1239,8 @@ class ClassEmitter(coreSpec: CoreSpec) {
     val globalInstanceID = genGlobalID.forModuleInstance(className)
     val ctorID =
       genFunctionID.forMethod(MemberNamespace.Constructor, className, NoArgConstructorName)
-    val resultType = watpe.RefType(genTypeID.forClass(className))
+    val resultType =
+      watpe.RefType(watpe.HeapType(genTypeID.forClass(className), exact = useCustomDescriptors))
 
     val fb = new FunctionBuilder(
       ctx.moduleBuilder,
@@ -975,10 +1275,7 @@ class ClassEmitter(coreSpec: CoreSpec) {
             // then, throw
             fb += wa.GlobalGet(genGlobalID.forVTable(className))
             fb += wa.Call(genFunctionID.throwModuleInitError)
-
-            // the fake result is particularly awkward here
-            SWasmGen.genForwardThrowAlwaysAsReturn(
-                fb, List(wa.Call(genFunctionID.newDefault(className))))
+            fb += wa.Unreachable // for clarity; technically redundant since the stacks align
           }
         }
 
@@ -991,7 +1288,6 @@ class ClassEmitter(coreSpec: CoreSpec) {
       fb += wa.Call(genFunctionID.newDefault(className))
       fb += wa.LocalTee(instanceLocal)
       fb += wa.Call(ctorID)
-      SWasmGen.genForwardThrowAsReturn(fb, List(wa.LocalGet(instanceLocal)))
 
       // store it in the global
       fb += wa.LocalGet(instanceLocal)
@@ -1004,11 +1300,11 @@ class ClassEmitter(coreSpec: CoreSpec) {
     fb.buildAndAddToModule()
   }
 
-  private def genInterface(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
+  private def genItableType(clazz: LinkedClass, classInfo: ClassInfo)(
+      implicit ctx: WasmMainRecTypeContext): Unit = {
     assert(clazz.kind == ClassKind.Interface)
-    // gen itable type
+
     val className = clazz.name.name
-    val classInfo = ctx.getClassInfo(clazz.className)
     val itableTypeID = genTypeID.forITable(className)
     val itableType = watpe.StructType(
       classInfo.tableEntries.map { methodName =>
@@ -1025,16 +1321,26 @@ class ClassEmitter(coreSpec: CoreSpec) {
       makeDebugName(ns.ITable, className),
       itableType
     )
+  }
+
+  private def genInterface(clazz: LinkedClass, classInfo: ClassInfo)(
+      implicit ctx: WasmContext): Unit = {
+    assert(clazz.kind == ClassKind.Interface)
+
+    genBareTypeDataIfRequired(clazz, classInfo)
 
     if (clazz.hasInstanceTests) {
-      genInterfaceInstanceTest(clazz)
+      genInterfaceInstanceTest(clazz, classInfo)
       if (semantics.asInstanceOfs != CheckedBehavior.Unchecked)
         genInterfaceCastFunction(clazz)
     }
   }
 
-  private def genJSClass(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
+  private def genJSClass(clazz: LinkedClass, classInfo: ClassInfo)(
+      implicit ctx: WasmContext): Unit = {
     assert(clazz.kind.isJSClass)
+
+    genBareTypeDataIfRequired(clazz, classInfo)
 
     if (clazz.hasInstances) {
       genCreateJSClassFunction(clazz)
@@ -1412,7 +1718,7 @@ class ClassEmitter(coreSpec: CoreSpec) {
       makeDebugName(ns.JSClassValueCache, className),
       isMutable = true,
       watpe.RefType.anyref,
-      wa.Expr(List(wa.RefNull(watpe.HeapType.Any)))
+      wa.Expr(List(wa.RefNull(watpe.HeapType.None)))
     )
     ctx.addGlobal(cachedJSClassGlobal)
 
@@ -1445,7 +1751,7 @@ class ClassEmitter(coreSpec: CoreSpec) {
         makeDebugName(ns.ModuleInstance, className),
         isMutable = true,
         watpe.RefType.anyref,
-        wa.Expr(List(wa.RefNull(watpe.HeapType.Any)))
+        wa.Expr(List(wa.RefNull(watpe.HeapType.None)))
       )
     )
 
@@ -1514,6 +1820,62 @@ class ClassEmitter(coreSpec: CoreSpec) {
     )
   }
 
+  private def genJSMethodDef(classInfo: ClassInfo, method: JSMethodDef)(
+      implicit ctx: WasmContext): Unit = {
+    implicit val pos = method.pos
+
+    val className = classInfo.name
+    val StringLiteral(methodName) = method.name: @unchecked
+
+    FunctionEmitter.emitFunction(
+      genFunctionID.forExportedMethod(className, methodName),
+      makeDebugName(ns.ExportedMethod, className, methodName),
+      enclosingClassName = Some(className),
+      captureParamDefs = None,
+      receiverType = Some(transformClassType(className, nullable = false, exact = false)),
+      method.args,
+      method.restParam,
+      method.body,
+      resultType = AnyType
+    )
+  }
+
+  private def genJSPropertyDef(classInfo: ClassInfo, prop: JSPropertyDef)(
+      implicit ctx: WasmContext): Unit = {
+    implicit val pos = prop.pos
+
+    val className = classInfo.name
+    val StringLiteral(propName) = prop.name: @unchecked
+
+    for (getterBody <- prop.getterBody) {
+      FunctionEmitter.emitFunction(
+        genFunctionID.forExportedPropGetter(className, propName),
+        makeDebugName(ns.ExportedPropGetter, className, propName),
+        enclosingClassName = Some(className),
+        captureParamDefs = None,
+        receiverType = Some(transformClassType(className, nullable = false, exact = false)),
+        paramDefs = Nil,
+        restParam = None,
+        getterBody,
+        resultType = AnyType
+      )
+    }
+
+    for ((arg, setterBody) <- prop.setterArgAndBody) {
+      FunctionEmitter.emitFunction(
+        genFunctionID.forExportedPropSetter(className, propName),
+        makeDebugName(ns.ExportedPropSetter, className, propName),
+        enclosingClassName = Some(className),
+        captureParamDefs = None,
+        receiverType = Some(transformClassType(className, nullable = false, exact = false)),
+        List(arg),
+        restParam = None,
+        setterBody,
+        resultType = VoidType
+      )
+    }
+  }
+
   private def genMethod(clazz: LinkedClass, method: MethodDef)(
       implicit ctx: WasmContext): Unit = {
     implicit val pos = method.pos
@@ -1548,33 +1910,20 @@ class ClassEmitter(coreSpec: CoreSpec) {
     val body = method.body.getOrElse(throw new Exception("abstract method cannot be transformed"))
 
     // Emit the function
-    if (coreSpec.moduleKind == ModuleKind.MinimalWasmModule &&
-        className == SpecialNames.WasmScalajsComClass &&
-        namespace == MemberNamespace.Public && !methodName.isReflectiveProxy) {
-      emitSpecialMethod(
-        functionID,
-        originalName,
-        className,
-        methodName,
-        receiverType.get,
-        method.args,
-        method.resultType
-      )
-    } else {
-      FunctionEmitter.emitFunction(
-        functionID,
-        originalName,
-        Some(className),
-        captureParamDefs = None,
-        receiverType,
-        method.args,
-        restParam = None,
-        body,
-        method.resultType
-      )
-    }
+    FunctionEmitter.emitFunction(
+      functionID,
+      originalName,
+      Some(className),
+      captureParamDefs = None,
+      receiverType,
+      method.args,
+      restParam = None,
+      body,
+      method.resultType
+    )
 
-    if (namespace == MemberNamespace.Public && !isHijackedClass) {
+    if (namespace == MemberNamespace.Public &&
+        (!isHijackedClass || ctx.hijackedClassesWithBoxes.contains(className))) {
       /* Also generate the bridge that is stored in the table entries. In table
        * entries, the receiver type is always `(ref any)`.
        *
@@ -1596,9 +1945,14 @@ class ClassEmitter(coreSpec: CoreSpec) {
       fb.setResultTypes(TypeTransformer.transformResultType(method.resultType))
       fb.setFunctionType(ctx.tableFunctionType(methodName))
 
-      // Load and cast down the receiver
+      // Load and cast down the receiver; for a hijacked class, extract the value from the box
       fb += wa.LocalGet(receiverParam)
       receiverType match {
+        case _ if isHijackedClass =>
+          val boxStructTypeID = genTypeID.forClass(className)
+          fb += wa.RefCast(watpe.RefType(boxStructTypeID))
+          if (className != BoxedUnitClass && className != BoxedStringClass)
+            fb += wa.StructGet(boxStructTypeID, genFieldID.boxValue)
         case Some(watpe.RefType(_, watpe.HeapType.Any)) =>
           () // no cast necessary
         case Some(receiverType: watpe.RefType) =>
@@ -1618,211 +1972,54 @@ class ClassEmitter(coreSpec: CoreSpec) {
     }
   }
 
-  /** Generates struct type definition for a component resource class.
-   *
-   *  Resource structs wrap an i32 handle with vtable and idHashCode fields.
-   *  The idHashCode field is kept for being subtype of ObjectStruct,
-   *  but the custom hashCode method returns the handle value instead.
-   *  struct { vtable: ref ObjectVTable, idHashCode: i32, handle: i32 }
-   */
-  private def genResourceStruct(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
-    val className = clazz.className
-    val structTypeID = genTypeID.forClass(className)
+  private def genWasmImportedMethod(clazz: LinkedClass, member: WasmImportedMethodDef)(
+      implicit ctx: WasmContext): Unit = {
+    val functionID =
+      genFunctionID.forMethod(member.flags.namespace, clazz.className, member.name.name)
+    val params = member.args.map(arg => transformWasmInteropParamType(arg.ptpe))
+    val results = transformWasmInteropResultType(member.resultType)
+    val functionType = ctx.moduleBuilder.functionTypeToTypeID(watpe.FunctionType(params, results))
 
-    val vtableField = watpe.StructField(
-      genFieldID.objStruct.vtable,
-      OriginalName(genFieldID.objStruct.vtable.toString()),
-      watpe.RefType(genTypeID.ObjectVTable),
-      isMutable = false
-    )
-
-    val idHashCodeField = {
-      watpe.StructField(
-        genFieldID.objStruct.idHashCode,
-        OriginalName(genFieldID.objStruct.idHashCode.toString()),
-        watpe.Int32,
-        isMutable = true
-      )
-    }
-
-    val handleField = watpe.StructField(
-      genFieldID.handle,
-      OriginalName(genFieldID.handle.toString()),
-      watpe.Int32,
-      isMutable = false
-    )
-    val fields = List(vtableField, idHashCodeField, handleField)
-
-    ctx.mainRecType.addSubType(
-      watpe.SubType(
-        structTypeID,
-        makeDebugName(ns.ResourceClassInstance, className),
-        isFinal = true,
-        superType = Some(genTypeID.ObjectStruct),
-        watpe.StructType(fields)
+    ctx.moduleBuilder.addImport(
+      wamod.Import(
+        member.moduleName,
+        member.functionName,
+        wamod.ImportDesc.Func(
+          functionID,
+          makeDebugName(ns.WasmImport, s"${member.moduleName}.${member.functionName}"),
+          functionType
+        )
       )
     )
   }
 
-  /** Generates vtable for a component resource class.
-   *
-   *  Resource vtables reuse Object's vtable type and contain TypeData with the
-   *  resource name (e.g., "resource<ClassName>") and all Object methods.
-   */
-  private def genResourceVTable(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
-    assert(clazz.kind == ClassKind.WasmComponentResourceClass)
-    val className = clazz.className
-    val vtableTypeID = genTypeID.ObjectVTable
-    val objectClassInfo = ctx.getClassInfo(ObjectClass)
+  private def genWasmMethodExport(owningClass: ClassName,
+      exportDef: TopLevelWasmMethodExportDef)(implicit ctx: WasmContext): Unit = {
+    implicit val pos = exportDef.pos
 
-    // Generate custom hashCode and equals methods for this resource
-    genResourceHashCode(className)
-    genResourceEquals(className)
+    val methodName = exportDef.methodName
+    val paramTypes = methodName.paramTypeRefs.map(inferTypeFromTypeRef(_))
+    val resultType = inferTypeFromTypeRef(methodName.resultTypeRef)
+    val functionID = genFunctionID.forExport(exportDef.exportName)
+    val methodFunctionID = genFunctionID.forMethod(
+        MemberNamespace.PublicStatic, owningClass, methodName)
 
-    val itableSlots = ClassEmitter.genItableSlots(objectClassInfo, Nil)
-
-    val vtableSlots = objectClassInfo.tableEntries.map { methodName =>
-      val functionID = {
-        if (methodName == MethodName("hashCode", Nil, IntRef))
-          genFunctionID.forTableEntry(className, methodName)
-        else if (methodName == MethodName("equals", List(ObjectRef), BooleanRef))
-          genFunctionID.forTableEntry(className, methodName)
-        else
-          objectClassInfo.resolvedMethodInfos(methodName).tableEntryID
-      }
-      ctx.refFuncWithDeclaration(functionID)
+    val fb = new FunctionBuilder(ctx.moduleBuilder, functionID,
+        OriginalName(exportDef.exportName), pos)
+    val params = paramTypes.zipWithIndex.map { case (tpe, idx) =>
+      fb.addParam(idx.toString(), transformWasmInteropParamType(tpe))
     }
+    fb.setResultTypes(transformWasmInteropResultType(resultType))
 
-    val strictAncestorsTypeData = List(
-      wa.GlobalGet(genGlobalID.forVTable(ObjectClass)),
-      wa.ArrayNewFixed(genTypeID.typeDataArray, 1)
-    )
-
-    val nameStr = "resource<" + runtimeClassNameOf(className) + ">"
-    val nameValue = {
-      ctx.stringPool.getConstantStringDataInstr(nameStr) :+
-      wa.RefNull(watpe.HeapType(genTypeID.wasmString))
+    for ((param, tpe) <- params.zip(paramTypes)) {
+      fb += wa.LocalGet(param)
+      WasmInteropGen.genWasmToScala(fb, tpe)
     }
-
-    val vtableInit: List[wa.Instr] = nameValue ::: List(
-      wa.I32Const(KindClass),
-      wa.I32Const(0) // specialInstanceTypes
-    ) ::: (
-      strictAncestorsTypeData // strictAncestors = [Object]
-    ) ::: List(
-      wa.RefNull(watpe.HeapType.None), // componentType
-      wa.RefNull(watpe.HeapType.None), // classOf
-      wa.RefNull(watpe.HeapType.None), // arrayOf
-      wa.RefNull(watpe.HeapType.NoFunc), // cloneFunction
-      wa.RefNull(watpe.HeapType.NoFunc), // isJSClassInstance
-      wa.ArrayNewFixed(genTypeID.reflectiveProxies, 0) // reflectiveProxies
-    ) ::: itableSlots ::: vtableSlots ::: List(
-      wa.StructNew(genTypeID.ObjectVTable)
-    )
-
-    ctx.addGlobal(
-      wamod.Global(
-        genGlobalID.forVTable(className),
-        makeDebugName(ns.TypeData, className),
-        isMutable = false,
-        watpe.RefType(vtableTypeID),
-        wa.Expr(vtableInit)
-      )
-    )
-  }
-
-  /** Generates the asInstance cast function for a resource type.
-   *
-   *  This function casts from anyref to the resource struct type.
-   *  It's used when Result/Option type erasure causes resource types to be stored as anyref.
-   */
-  private def genResourceCastFunction(clazz: LinkedClass)(implicit ctx: WasmContext): Unit = {
-    val className = clazz.className
-    val resourceStructType = watpe.RefType.nullable(genTypeID.forClass(className))
-
-    val fb = new FunctionBuilder(
-      ctx.moduleBuilder,
-      genFunctionID.asInstance(ClassType(className, nullable = true, exact = false)),
-      makeDebugName(ns.AsInstance, className),
-      clazz.pos
-    )
-    val objParam = fb.addParam("obj", watpe.RefType.anyref)
-    fb.setResultType(resourceStructType)
-
-    fb.block() { successLabel =>
-      fb += wa.LocalGet(objParam)
-      fb += wa.BrOnNull(successLabel)
-
-      fb += wa.RefTest(resourceStructType.toNonNullable)
-      fb += wa.BrIf(successLabel)
-
-      fb += wa.LocalGet(objParam)
-      fb += wa.GlobalGet(genGlobalID.forVTable(className))
-      fb += wa.Call(genFunctionID.classCastException)
-      SWasmGen.genForwardThrowAlwaysAsReturn(fb, List(wa.RefNull(watpe.HeapType.None)))
-    }
-
-    fb += wa.LocalGet(objParam)
-    if (resourceStructType != watpe.RefType.anyref)
-      fb += wa.RefCast(resourceStructType)
-
+    fb += wa.Call(methodFunctionID)
+    WasmInteropGen.genScalaToWasm(fb, resultType)
     fb.buildAndAddToModule()
-  }
 
-  private def emitSpecialMethod(
-      functionID: wanme.FunctionID,
-      originalName: OriginalName,
-      enclosingClassName: ClassName,
-      methodName: MethodName,
-      receiverType: watpe.Type,
-      paramDefs: List[ParamDef],
-      resultType: Type
-  )(implicit ctx: WasmContext, pos: Position): Unit = {
-    val fb = new FunctionBuilder(ctx.moduleBuilder, functionID, originalName, pos)
-    val receiverParam = fb.addParam("this", receiverType)
-    val paramLocals = paramDefs.map { paramDef =>
-      fb.addParam(paramDef.originalName.orElse(paramDef.name.name),
-          transformParamType(paramDef.ptpe))
-    }
-    fb.setResultTypes(transformResultType(resultType))
-
-    if (enclosingClassName == SpecialNames.WasmScalajsComClass) {
-      methodName.simpleName.nameString match {
-        case "send" =>
-          fb += wa.LocalGet(paramLocals(0))
-          fb += wa.RefAsNonNull
-          fb += wa.Call(genFunctionID.wasmString.getWholeChars)
-          fb += wa.Call(genFunctionID.wasmEssentials.scalajsCom.send)
-
-        case "init" =>
-          genHandleMessage()
-          fb += ctx.refFuncWithDeclaration(genFunctionID.wasmEssentials.handleMessage)
-          fb += wa.Call(genFunctionID.wasmEssentials.scalajsCom.init)
-
-        case _ =>
-          throw new AssertionError(s"Unknown ScalajsCom method ${methodName.nameString}")
-      }
-    } else {
-      throw new AssertionError(s"Unknown class ${enclosingClassName.nameString}")
-    }
-
-    fb.buildAndAddToModule()
-  }
-
-  private def genHandleMessage()(implicit ctx: WasmContext): Unit = {
-    val fb = new FunctionBuilder(ctx.moduleBuilder, genFunctionID.wasmEssentials.handleMessage,
-        OriginalName(genFunctionID.wasmEssentials.handleMessage.toString()), Position.NoPosition)
-    val message = fb.addParam("message", watpe.RefType(genTypeID.i16Array))
-
-    fb += wa.Call(genFunctionID.loadModule(SpecialNames.JSRPCClass))
-    fb += wa.LocalGet(message)
-    fb += wa.LocalGet(message)
-    fb += wa.ArrayLen
-    fb += wa.RefNull(watpe.HeapType(genTypeID.wasmString))
-    fb += wa.StructNew(genTypeID.wasmString)
-    fb += wa.Call(genFunctionID.forMethod(MemberNamespace.Public,
-        SpecialNames.JSRPCClass, SpecialNames.handleMessageMethodName))
-    fb.buildAndAddToModule()
+    ctx.moduleBuilder.addExport(wamod.Export(exportDef.exportName, wamod.ExportDesc.Func(functionID)))
   }
 
   private def makeDebugName(namespace: UTF8String, exportedName: String): OriginalName =
@@ -1851,6 +2048,11 @@ class ClassEmitter(coreSpec: CoreSpec) {
       methodName: MethodName
   ): OriginalName = {
     OriginalName(namespace ++ className.encoded ++ dotUTF8String ++ methodNameUTF8String(methodName))
+  }
+
+  private def makeDebugName(namespace: UTF8String, className: ClassName,
+      exportedName: String): OriginalName = {
+    OriginalName(namespace ++ className.encoded ++ dotUTF8String ++ UTF8String(exportedName))
   }
 }
 
@@ -1890,20 +2092,29 @@ object ClassEmitter {
     val TopLevelExport = UTF8String("e.")
     val TopLevelExportSetter = UTF8String("u.")
 
+    // Wasm only -- string
+    val WasmImport = UTF8String("wi.")
+
     // Wasm only -- className + methodName
     val TableEntry = UTF8String("m.")
+
+    // Wasm only -- className + exported member name
+    val ExportedMethod = UTF8String("em.")
+    val ExportedPropGetter = UTF8String("eg.")
+    val ExportedPropSetter = UTF8String("es.")
 
     // Wasm only -- fieldName
     val InstanceField = UTF8String("f.")
 
     // Wasm only -- className
+    val JSPrototype = UTF8String("jsp.")
     val ClassInstance = UTF8String("c.")
     val CreateJSClass = UTF8String("c.")
     val VTable = UTF8String("v.")
+    val ArrayVTable = UTF8String("av.")
     val ITable = UTF8String("it.")
     val Clone = UTF8String("clone.")
     val NewDefault = UTF8String("new.")
-    val ResourceClassInstance = UTF8String("r.")
   }
 
   private val thisOriginalName: OriginalName = OriginalName("this")
@@ -1932,11 +2143,11 @@ object ClassEmitter {
    *  @param ancestors
    *    The list of ancestors of the target class.
    */
-  def genItableSlots(classInfoForResolving: WasmContext.ClassInfo,
+  def genItableSlots(classInfoForResolving: ClassInfo,
       ancestors: List[ClassName])(
       implicit ctx: WasmContext): List[wa.Instr] = {
     val itablesInit = Array.fill[List[wa.Instr]](ctx.itablesLength) {
-      List(wa.RefNull(watpe.HeapType.Struct))
+      List(wa.RefNull(watpe.HeapType.None))
     }
     val resolvedMethodInfos = classInfoForResolving.resolvedMethodInfos
 

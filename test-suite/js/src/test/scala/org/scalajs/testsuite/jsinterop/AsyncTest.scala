@@ -16,7 +16,7 @@ import scala.scalajs.js
 import scala.scalajs.js.JSConverters._
 import scala.scalajs.js.|
 import scala.scalajs.LinkingInfo.{linkTimeIf, moduleKind}
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo.ModuleKind.{WasmModule, WasmComponent}
 
 import scala.concurrent.{Future, ExecutionContext}
 import scala.scalajs.concurrent._
@@ -90,7 +90,7 @@ class AsyncTest {
   // format: off
   // scalastyle:off line.size.limit
 
-  @Test def scalaScalajsConcurrentJSExecutionContextQueue(): Unit = { linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
+  @Test def scalaScalajsConcurrentJSExecutionContextQueue(): Unit = { linkTimeIf(moduleKind != WasmModule && moduleKind != WasmComponent) {
     assumeTrue("Assumed js.Dynamic.global.Promise is undefined",
         js.typeOf(js.Dynamic.global.Promise) == "undefined")
     TimeoutMock.withMockedTimeout { tick =>
@@ -100,7 +100,7 @@ class AsyncTest {
     }
   }{()}}
 
-  @Test def scalaScalaConcurrentExecutionContextGlobal(): Unit = { linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
+  @Test def scalaScalaConcurrentExecutionContextGlobal(): Unit = { linkTimeIf(moduleKind != WasmModule && moduleKind != WasmComponent) {
     assumeTrue("Assumed js.Dynamic.global.Promise is undefined",
         js.typeOf(js.Dynamic.global.Promise) == "undefined")
     TimeoutMock.withMockedTimeout { tick =>
@@ -112,7 +112,7 @@ class AsyncTest {
     }
   }{()}}
 
-  @Test def scalaScalajsConcurrentQueueExecutionContext(): Unit = { linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
+  @Test def scalaScalajsConcurrentQueueExecutionContext(): Unit = { linkTimeIf(moduleKind != WasmModule && moduleKind != WasmComponent) {
     TimeoutMock.withMockedTimeout { tick =>
       PromiseMock.withMockedPromiseIfExists { optProcessQueue =>
         implicit val executor = QueueExecutionContext()
@@ -131,7 +131,7 @@ class AsyncTest {
     }.foreach(assertQueueExecOrderCompleted)
   }
 
-  @Test def scalaScalajsConcurrentQueueExecutionContextTimeouts(): Unit = { linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
+  @Test def scalaScalajsConcurrentQueueExecutionContextTimeouts(): Unit = { linkTimeIf(moduleKind != WasmModule && moduleKind != WasmComponent) {
     TimeoutMock.withMockedTimeout { tick =>
       implicit val executor = QueueExecutionContext.timeouts()
       queueExecOrderTests { () =>
@@ -140,7 +140,7 @@ class AsyncTest {
     }
   }{()}}
 
-  @Test def scalaScalajsConcurrentQueueExecutionContextPromises(): Unit = { linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
+  @Test def scalaScalajsConcurrentQueueExecutionContextPromises(): Unit = { linkTimeIf(moduleKind != WasmModule && moduleKind != WasmComponent) {
     PromiseMock.withMockedPromise { processQueue =>
       implicit val executor = QueueExecutionContext.promises()
       queueExecOrderTests { () =>
@@ -167,7 +167,7 @@ class AsyncTest {
     f.map(v => assertEquals(Seq(3, 5), v))
   }
 
-  @Test def jsPromiseToFutureBasicCase(): Unit = { linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
+  @Test def jsPromiseToFutureBasicCase(): Unit = { linkTimeIf(moduleKind != WasmModule && moduleKind != WasmComponent) {
     PromiseMock.withMockedPromise { processQueue =>
       implicit val ec = QueueExecutionContext.promises()
 
@@ -192,7 +192,7 @@ class AsyncTest {
     }
   }{()}}
 
-  @Test def scalaConcurrentFutureToJSPromiseBasicCase(): Unit = { linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
+  @Test def scalaConcurrentFutureToJSPromiseBasicCase(): Unit = { linkTimeIf(moduleKind != WasmModule && moduleKind != WasmComponent) {
     PromiseMock.withMockedPromise { processQueue =>
       implicit val ec = QueueExecutionContext.promises()
 
@@ -214,7 +214,7 @@ class AsyncTest {
     }
   }{()}}
 
-  @Test def scalaConcurrentFutureToJSPromiseThenableCase(): Unit = { linkTimeIf(moduleKind != MinimalWasmModule && moduleKind != WasmComponent) {
+  @Test def scalaConcurrentFutureToJSPromiseThenableCase(): Unit = { linkTimeIf(moduleKind != WasmModule && moduleKind != WasmComponent) {
     PromiseMock.withMockedPromise { processQueue =>
       implicit val ec = QueueExecutionContext.promises()
 

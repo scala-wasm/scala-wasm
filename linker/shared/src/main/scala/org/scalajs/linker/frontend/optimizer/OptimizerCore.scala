@@ -305,6 +305,8 @@ private[optimizer] abstract class OptimizerCore(
       val canRuleOutBasedOnExactness = exprType match {
         case ClassType(_, _, exact) =>
           exact
+        case ArrayType(ArrayTypeRef(_: PrimRef, _), _, _) =>
+          true // arrays of primitive types (of any depth) are effectively final
         case ArrayType(_, _, exact) =>
           exact
         case AnyType | AnyNotNullType =>
@@ -334,9 +336,18 @@ private[optimizer] abstract class OptimizerCore(
           true
       }
 
+      def isTestTypeFinal: Boolean = testType match {
+        case _ if testTypeKnownToBeFinal =>
+          true
+        case ArrayType(ArrayTypeRef(_: PrimRef, _), _, _) =>
+          true
+        case _ =>
+          false
+      }
+
       if (canRuleOutBasedOnExactness)
         notANonNullInstance
-      else if (testTypeKnownToBeFinal && !isSubtype(testType.toNonNullable, exprType))
+      else if (isTestTypeFinal && !isSubtype(testType.toNonNullable, exprType))
         notANonNullInstance
       else
         TypeTestResult.Unknown
@@ -604,7 +615,7 @@ private[optimizer] abstract class OptimizerCore(
 
       case tree: ApplyStatically =>
         trampoline {
-          pretransformStaticApply(tree, isStat, usePreTransform = false)(
+          pretransformApplyStatically(tree, isStat, usePreTransform = false)(
               finishTransform(isStat))
         }
 
@@ -613,6 +624,9 @@ private[optimizer] abstract class OptimizerCore(
           pretransformApplyStatic(tree, isStat, usePreTransform = false)(
               finishTransform(isStat))
         }
+
+      case ApplyWasmImport(cls, method, args) =>
+        ApplyWasmImport(cls, method, args.map(transformExpr(_)))(tree.tpe)
 
       case tree: ApplyDynamicImport =>
         trampoline {
@@ -1083,7 +1097,7 @@ private[optimizer] abstract class OptimizerCore(
             usePreTransform = true)(cont)
 
       case tree: ApplyStatically =>
-        pretransformStaticApply(tree, isStat = false,
+        pretransformApplyStatically(tree, isStat = false,
             usePreTransform = true)(cont)
 
       case tree: ApplyStatic =>
@@ -1368,6 +1382,14 @@ private[optimizer] abstract class OptimizerCore(
     }
   }
 
+  /** Pretransforms a `Select`.
+   *
+   *  When `isLhsOfAssign = true`, the resulting `PreTransform` may resolve to
+   *  a tree that is not directly an `AssignLhs`. It may be a `Block` or
+   *  `PreTransBlock` instead. This is an abuse of the sytem.
+   *  The pretransformed lhs must be given to `pretransformAssign`, which is
+   *  the only method who can deal with that.
+   */
   private def pretransformSelectCommon(tree: Select, isLhsOfAssign: Boolean)(
       cont: PreTransCont)(
       implicit scope: Scope): TailRec[Tree] = {
@@ -1379,6 +1401,14 @@ private[optimizer] abstract class OptimizerCore(
     }
   }
 
+  /** Pretransforms a `Select`-style field section.
+   *
+   *  When `isLhsOfAssign = true`, the resulting `PreTransform` may resolve to
+   *  a tree that is not directly an `AssignLhs`. It may be a `Block` or
+   *  `PreTransBlock` instead. This is an abuse of the sytem.
+   *  The pretransformed lhs must be given to `pretransformAssign`, which is
+   *  the only method who can deal with that.
+   */
   private def pretransformSelectCommon(expectedType: Type,
       preTransQual: PreTransform, optQualDeclaredType: Option[Type],
       field: FieldIdent, isLhsOfAssign: Boolean)(
@@ -1541,8 +1571,22 @@ private[optimizer] abstract class OptimizerCore(
 
   private def pretransformAssign(tlhs: PreTransform, trhs: PreTransform)(
       cont: PreTransCont)(implicit scope: Scope, pos: Position): TailRec[Tree] = {
-    def contAssign(lhs: Tree, rhs: Tree) =
-      cont(PreTransTree(Assign(lhs.asInstanceOf[AssignLhs], rhs)))
+    def contAssign(lhs: Tree, rhs: Tree): TailRec[Tree] = {
+      val assignTree = lhs match {
+        case lhs: AssignLhs =>
+          Assign(lhs, rhs)
+        case Block(stats :+ (expr: AssignLhs)) =>
+          /* See the doc of pretransformSelectCommon. We recover here from the
+           * fact that it produces Blocks ending in an AssignLhs, which is
+           * normally not allowed.
+           */
+          Block(stats, Assign(expr, rhs))
+        case _ =>
+          throw new AssertionError(
+              s"unexpected non-lhs for Assign after optimizing at ${lhs.pos}:\n$lhs")
+      }
+      cont(PreTransTree(assignTree))
+    }
 
     resolvePreTransform(tlhs) match {
       case PreTransRecordTree(lhsTree, lhsStructure, lhsCancelFun) =>
@@ -1735,7 +1779,9 @@ private[optimizer] abstract class OptimizerCore(
       finishTransformBindings(bindingsAndStats, finishTransformStat(result))
 
     case PreTransUnaryOp(op, lhs) =>
-      if (!UnaryOp.isSideEffectFreeOp(op))
+      if (op == UnaryOp.ToString && UnaryOp.hasPureToString(lhs.tpe.base))
+        finishTransformStat(lhs)
+      else if (!UnaryOp.isSideEffectFreeOp(op))
         finishTransformExpr(stat)
       else
         finishTransformStat(lhs)
@@ -1891,6 +1937,8 @@ private[optimizer] abstract class OptimizerCore(
     case Closure(_, _, _, _, _, _, captureValues) =>
       Block(captureValues.map(keepOnlySideEffects))(stat.pos)
     case UnaryOp(op, arg) if UnaryOp.isSideEffectFreeOp(op) =>
+      keepOnlySideEffects(arg)
+    case UnaryOp(UnaryOp.ToString, arg) if UnaryOp.hasPureToString(arg.tpe) =>
       keepOnlySideEffects(arg)
     case If(cond, thenp, elsep) =>
       (keepOnlySideEffects(thenp), keepOnlySideEffects(elsep)) match {
@@ -2106,6 +2154,9 @@ private[optimizer] abstract class OptimizerCore(
         case ApplyStatic(flags, className, method, args) =>
           recs(args).mapOrFailed(ApplyStatic(flags, className, method, _)(body.tpe))
 
+        case ApplyWasmImport(className, method, args) =>
+          recs(args).mapOrFailed(ApplyWasmImport(className, method, _)(body.tpe))
+
         case UnaryOp(op, arg) =>
           rec(arg).mapOrKeepGoingIf(UnaryOp(op, _))(keepGoingIf = UnaryOp.isPureOp(op))
 
@@ -2121,7 +2172,7 @@ private[optimizer] abstract class OptimizerCore(
                 (op: @switch) match {
                   case Int_/ | Int_% | Int_unsigned_/ | Int_unsigned_% |
                       Long_/ | Long_% | Long_unsigned_/ | Long_unsigned_% |
-                      String_+ | String_charAt | Class_cast | Class_newArray =>
+                      String_charAt | Class_cast | Class_newArray =>
                     false
                   case _ =>
                     true
@@ -2463,31 +2514,41 @@ private[optimizer] abstract class OptimizerCore(
       PrimTypeToBoxedClass(tpe)
   }
 
-  private def pretransformStaticApply(tree: ApplyStatically, isStat: Boolean,
+  private def pretransformApplyStatically(tree: ApplyStatically, isStat: Boolean,
       usePreTransform: Boolean)(
       cont: PreTransCont)(
       implicit scope: Scope): TailRec[Tree] = {
-    val ApplyStatically(flags, receiver, className,
-        methodIdent @ MethodIdent(methodName), args) = tree
+    val ApplyStatically(flags, receiver, className, methodIdent, args) = tree
     implicit val pos = tree.pos
 
-    def treeNotInlined0(transformedReceiver: Tree, transformedArgs: List[Tree]) = {
-      cont(PreTransTree(ApplyStatically(flags, transformedReceiver, className,
-          methodIdent, transformedArgs)(tree.tpe)))
+    pretransformExprs(receiver, args) { (treceiver, targs) =>
+      pretransformApplyStatically(flags, treceiver, className, methodIdent,
+          targs, tree.tpe, isStat, usePreTransform)(cont)
     }
+  }
+
+  private def pretransformApplyStatically(flags: ApplyFlags, treceiver: PreTransform,
+      className: ClassName, methodIdent: MethodIdent, targs: List[PreTransform],
+      resultType: Type, isStat: Boolean, usePreTransform: Boolean)(
+      cont: PreTransCont)(
+      implicit scope: Scope, pos: Position): TailRec[Tree] = {
+
+    def treeNotInlined: TailRec[Tree] = {
+      cont(PreTransTree(ApplyStatically(flags, finishTransformExpr(treceiver),
+          className, methodIdent, targs.map(finishTransformExpr(_)))(resultType)))
+    }
+
+    val methodName = methodIdent.name
 
     if (methodName.isReflectiveProxy) {
       // Never inline reflective proxies
-      treeNotInlined0(transformExpr(receiver), args.map(transformExpr))
+      treeNotInlined
     } else {
       val target = staticCall(className, MemberNamespace.forNonStaticCall(flags),
           methodName)
-      pretransformExprs(receiver, args) { (treceiver, targs) =>
-        pretransformSingleDispatch(flags, target, Some(treceiver), targs, isStat, usePreTransform)(
-            cont) {
-          treeNotInlined0(finishTransformExpr(treceiver),
-              targs.map(finishTransformExpr))
-        }
+      pretransformSingleDispatch(flags, target, Some(treceiver), targs, isStat, usePreTransform)(
+          cont) {
+        treeNotInlined
       }
     }
   }
@@ -2898,14 +2959,73 @@ private[optimizer] abstract class OptimizerCore(
       throw new AssertionError("A method to inline must be conrete")
     }
 
+    val inlineScope = scope.inlining(allocationSites, target)
+    inlineBody(optReceiver, formals, resultType, body, args, isStat, usePreTransform)(
+        cont)(inlineScope, pos)
+  }
+
+  private def inlineBody(optReceiver: Option[(Type, PreTransform)],
+      formals: List[ParamDef], resultType: Type, body: Tree,
+      args: List[PreTransform], isStat: Boolean,
+      usePreTransform: Boolean)(
+      cont: PreTransCont)(
+      implicit scope: Scope, pos: Position): TailRec[Tree] = {
+
+    /* In the general case, when inlining a body, we must first bind the
+     * receiver and arguments to new LocalDefs, then substitute those for the
+     * VarRef's in the body.
+     *
+     * There are a number of common body shapes for which we can avoid these
+     * bindings, without altering evaluation order. This significantly reduces
+     * code size, and sometimes helps downstream operations, notably those that
+     * rely on folding nested tree shapes.
+     *
+     * This method recognizes those shapes and applies substitutions without
+     * bindings. If none of the shapes match the body, we go to
+     * inlineBodyWithBindings.
+     */
+
+    def finishTransformReceiverAsStat(): Tree =
+      optReceiver.fold[Tree](Skip())(r => checkNotNullStatement(r._2))
+
     def finishTransformArgsAsStat(): Tree = {
-      val newOptReceiver =
-        optReceiver.fold[Tree](Skip())(r => checkNotNullStatement(r._2))
+      val newOptReceiver = finishTransformReceiverAsStat()
       val newArgs = args.map(finishTransformStat(_))
       Block(newOptReceiver :: newArgs)
     }
 
+    def forceGetReceiver(): (Type, PreTransform) = {
+      optReceiver.getOrElse {
+        throw new AssertionError("There was a `this`, there should be a receiver")
+      }
+    }
+
+    def forceGetCheckedReceiver(): PreTransform = {
+      val (declaredType, receiver) = forceGetReceiver()
+      foldCast(checkNotNull(receiver), declaredType)
+    }
+
+    def matchFormals(innerArgs: List[Tree]): Boolean = {
+      innerArgs.size == formals.size && formals.zip(innerArgs).forall {
+        case (formal, innerArg) =>
+          innerArg match {
+            case VarRef(name) => name == formal.name.name
+            case _            => false
+          }
+      }
+    }
+
+    def makeContDiscardingReceiver(): PreTransCont = {
+      val receiverStat = finishTransformReceiverAsStat()
+      if (receiverStat.isInstanceOf[Skip])
+        cont
+      else
+        result => cont(PreTransBlock(receiverStat, result))
+    }
+
     body match {
+      // Some trivial bodies
+
       case Skip() =>
         assert(isStat, "Found Skip() in expression position")
         cont(PreTransTree(finishTransformArgsAsStat()))
@@ -2914,45 +3034,86 @@ private[optimizer] abstract class OptimizerCore(
         cont(PreTransTree(Block(finishTransformArgsAsStat(), body)))
 
       case This() if args.isEmpty =>
-        assert(optReceiver.isDefined,
-            "There was a `this`, there should be a receiver")
-        cont(foldCast(checkNotNull(optReceiver.get._2), optReceiver.get._1))
+        cont(forceGetCheckedReceiver())
 
+      // Getters
       case Select(This(), field) if formals.isEmpty =>
-        assert(optReceiver.isDefined,
-            "There was a `this`, there should be a receiver")
-        pretransformSelectCommon(body.tpe, optReceiver.get._2,
-            optQualDeclaredType = Some(optReceiver.get._1),
+        val (declaredType, receiver) = forceGetReceiver()
+        pretransformSelectCommon(body.tpe, receiver,
+            optQualDeclaredType = Some(declaredType),
             field, isLhsOfAssign = false)(cont)
 
+      // Setters
       case Assign(lhs @ Select(This(), field), VarRef(rhsName))
           if formals.size == 1 && formals.head.name.name == rhsName =>
         assert(isStat, "Found Assign in expression position")
-        assert(optReceiver.isDefined,
-            "There was a `this`, there should be a receiver")
 
-        val treceiver = optReceiver.get._2
+        val (declaredType, receiver) = forceGetReceiver()
         val trhs = args.head
 
         if (!isFieldRead(field.name)) {
           // Field is never read, discard assign, keep side effects only.
           cont(PreTransTree(finishTransformArgsAsStat()))
         } else {
-          pretransformSelectCommon(lhs.tpe, treceiver,
-              optQualDeclaredType = Some(optReceiver.get._1),
+          pretransformSelectCommon(lhs.tpe, receiver,
+              optQualDeclaredType = Some(declaredType),
               field, isLhsOfAssign = true) { tlhs =>
             pretransformAssign(tlhs, args.head)(cont)
           }
         }
 
+      // Static forwarders
+      case Apply(flags, innerReceiver @ LoadModule(receiverCls), method, innerArgs)
+          if matchFormals(innerArgs) && hasElidableConstructors(receiverCls) =>
+        val cont1 = makeContDiscardingReceiver()
+        pretransformExpr(innerReceiver) { tinnerReceiver =>
+          pretransformApply(flags, tinnerReceiver, method, args, body.tpe,
+              isStat, usePreTransform)(cont1)
+        }
+
+      // Bridges
+      case Apply(flags, This(), method, innerArgs) if matchFormals(innerArgs) =>
+        pretransformApply(flags, forceGetCheckedReceiver(), method, args,
+            body.tpe, isStat, usePreTransform)(cont)
+
+      // Mixin forwarders
+      case ApplyStatically(flags, This(), cls, method, innerArgs) if matchFormals(innerArgs) =>
+        pretransformApplyStatically(flags, forceGetCheckedReceiver(), cls,
+            method, args, body.tpe, isStat, usePreTransform)(cont)
+
+      // Mostly for consistency with the other kinds of applications
+      case ApplyStatic(flags, cls, method, innerArgs) if matchFormals(innerArgs) =>
+        val cont1 = makeContDiscardingReceiver()
+        pretransformApplyStatic(flags, cls, method, args, body.tpe,
+            isStat, usePreTransform)(cont1)
+
+      /* Shapes of some core javalib methods.
+       * Particularly useful for String.length(), String.charAt(i),
+       * Integer.unsigned_cmp(a, b), etc.
+       */
+
+      case UnaryOp(op, innerLhs) if matchFormals(innerLhs :: Nil) =>
+        val cont1 = makeContDiscardingReceiver()
+        pretransformUnaryOp(op, args.head)(cont1)
+
+      case UnaryOp(op, This()) if formals.isEmpty =>
+        pretransformUnaryOp(op, forceGetCheckedReceiver())(cont)
+
+      case BinaryOp(op, innerLhs, innerRhs)
+          if matchFormals(innerLhs :: innerRhs :: Nil) =>
+        val cont1 = makeContDiscardingReceiver()
+        pretransformBinaryOp(op, args.head, args.tail.head)(cont1)
+
+      case BinaryOp(op, This(), innerRhs) if matchFormals(innerRhs :: Nil) =>
+        pretransformBinaryOp(op, forceGetCheckedReceiver(), args.head)(cont)
+
       case _ =>
-        val targetID = (allocationSites, target)
-        inlineBody(optReceiver, formals, resultType, body, args, isStat,
-            usePreTransform)(cont)(scope.inlining(targetID), pos)
+        inlineWithBindings(optReceiver, formals, resultType, body, args, isStat,
+            usePreTransform)(cont)
     }
   }
 
-  private def inlineBody(optReceiver: Option[(Type, PreTransform)],
+  private def inlineWithBindings(optReceiver: Option[(Type, PreTransform)],
       formals: List[ParamDef], resultType: Type, body: Tree,
       args: List[PreTransform], isStat: Boolean,
       usePreTransform: Boolean)(
@@ -3229,16 +3390,6 @@ private[optimizer] abstract class OptimizerCore(
               isStat, usePreTransform)(
               cont1)
         }(cont)
-      case LongCompare =>
-        val List(tlhs, trhs) = targs
-        withSplitLong(tlhs) { (tlhsLo, tlhsHi, cont1) =>
-          withSplitLong(trhs) { (trhsLo, trhsHi, cont2) =>
-            pretransformApplyStatic(ApplyFlags.empty, LongImpl.RuntimeLongClass,
-                MethodIdent(LongImpl.compare), List(tlhsLo, tlhsHi, trhsLo, trhsHi), IntType,
-                isStat, usePreTransform)(
-                cont2)
-          }(cont1)
-        }(cont)
 
       // java.lang.Character
 
@@ -3246,8 +3397,8 @@ private[optimizer] abstract class OptimizerCore(
         withNewLocalDef(Binding.temp(LocalName("codePoint"), targs.head)) { (cpLocalDef, cont1) =>
           cont1(PreTransTree(Block(
             If(
-              Transient(WasmBinaryOp(WasmBinaryOp.I32GtU,
-                  cpLocalDef.newReplacement, IntLiteral(Character.MAX_CODE_POINT))),
+              BinaryOp(BinaryOp.Int_unsigned_>,
+                  cpLocalDef.newReplacement, IntLiteral(Character.MAX_CODE_POINT)),
               UnaryOp(UnaryOp.Throw,
                   New(IllegalArgumentExceptionClass, MethodIdent(NoArgConstructorName), Nil)),
               Skip()
@@ -3287,31 +3438,35 @@ private[optimizer] abstract class OptimizerCore(
               cont1)
         }(cont)
 
-      case MathAbsFloat =>
-        contTree(wasmUnaryOp(WasmUnaryOp.F32Abs, targs.head))
-      case MathAbsDouble =>
-        contTree(wasmUnaryOp(WasmUnaryOp.F64Abs, targs.head))
-      case MathCeil =>
-        contTree(wasmUnaryOp(WasmUnaryOp.F64Ceil, targs.head))
-      case MathFloor =>
-        contTree(wasmUnaryOp(WasmUnaryOp.F64Floor, targs.head))
       case MathRint =>
-        contTree(wasmUnaryOp(WasmUnaryOp.F64Nearest, targs.head))
-      case MathSqrt =>
-        contTree(wasmUnaryOp(WasmUnaryOp.F64Sqrt, targs.head))
+        val List(targ) = targs
+        targ match {
+          case PreTransLit(DoubleLiteral(x)) =>
+            contTree(DoubleLiteral(Math.rint(x)))
+          case PreTransUnaryOp(UnaryOp.FloatToDouble, x) =>
+            // Swap the operations to use F32Nearest; see also foldUnaryOp on floor/ceil
+            cont(PreTransUnaryOp(UnaryOp.FloatToDouble,
+                PreTransTree(wasmUnaryOp(WasmUnaryOp.F32Nearest, x))))
+          case _ =>
+            contTree(wasmUnaryOp(WasmUnaryOp.F64Nearest, targ))
+        }
 
-      case MathMinFloat =>
-        contTree(wasmBinaryOp(WasmBinaryOp.F32Min, targs.head, targs.tail.head))
-      case MathMinDouble =>
-        contTree(wasmBinaryOp(WasmBinaryOp.F64Min, targs.head, targs.tail.head))
-      case MathMaxFloat =>
-        contTree(wasmBinaryOp(WasmBinaryOp.F32Max, targs.head, targs.tail.head))
-      case MathMaxDouble =>
-        contTree(wasmBinaryOp(WasmBinaryOp.F64Max, targs.head, targs.tail.head))
       case MathCopySignFloat =>
-        contTree(wasmBinaryOp(WasmBinaryOp.F32Copysign, targs.head, targs.tail.head))
+        val List(tlhs, trhs) = targs
+        (tlhs, trhs) match {
+          case (PreTransLit(FloatLiteral(x)), PreTransLit(FloatLiteral(y))) =>
+            contTree(FloatLiteral(Math.copySign(x, y)))
+          case _ =>
+            contTree(wasmBinaryOp(WasmBinaryOp.F32Copysign, tlhs, trhs))
+        }
       case MathCopySignDouble =>
-        contTree(wasmBinaryOp(WasmBinaryOp.F64Copysign, targs.head, targs.tail.head))
+        val List(tlhs, trhs) = targs
+        (tlhs, trhs) match {
+          case (PreTransLit(DoubleLiteral(x)), PreTransLit(DoubleLiteral(y))) =>
+            contTree(DoubleLiteral(Math.copySign(x, y)))
+          case _ =>
+            contTree(wasmBinaryOp(WasmBinaryOp.F64Copysign, tlhs, trhs))
+        }
 
       case MathMultiplyFull =>
         def expand(targs: List[PreTransform]): TailRec[Tree] = {
@@ -3837,40 +3992,47 @@ private[optimizer] abstract class OptimizerCore(
     val UnaryOp(op, arg) = tree
 
     pretransformExpr(arg) { tlhs =>
-      def folded: PreTransform =
-        foldUnaryOp(op, tlhs)
+      pretransformUnaryOp(op, tlhs)(cont)
+    }
+  }
 
-      op match {
-        case UnaryOp.WrapAsThrowable =>
-          typeTestResult(tlhs.tpe, ThrowableClassType.toNonNullable) match {
-            case TypeTestResult.Subtype =>
-              cont(tlhs)
-            case TypeTestResult.NotAnInstance =>
-              pretransformNew(AllocationSite.Tree(tree), JavaScriptExceptionClass,
-                  MethodIdent(AnyArgConstructorName), tlhs :: Nil)(cont)
-            case TypeTestResult.Unknown | TypeTestResult.SubtypeOrNull =>
-              cont(folded)
-            case TypeTestResult.NotAnInstanceUnlessNull =>
-              throw new AssertionError(s"Unreachable; tlhs.tpe was ${tlhs.tpe} at $pos")
-          }
+  private def pretransformUnaryOp(op: UnaryOp.Code, tlhs: PreTransform)(
+      cont: PreTransCont)(
+      implicit scope: Scope, pos: Position): TailRec[Tree] = {
 
-        case UnaryOp.UnwrapFromThrowable =>
-          typeTestResult(tlhs.tpe, JavaScriptExceptionClassType.toNonNullable,
-              testTypeKnownToBeFinal = true) match {
-            case TypeTestResult.Subtype | TypeTestResult.SubtypeOrNull =>
-              pretransformSelectCommon(AnyType, tlhs, optQualDeclaredType = None,
-                  FieldIdent(exceptionFieldName), isLhsOfAssign = false)(cont)
-            case TypeTestResult.NotAnInstance =>
-              cont(checkNotNull(tlhs))
-            case TypeTestResult.Unknown =>
-              cont(folded)
-            case TypeTestResult.NotAnInstanceUnlessNull =>
-              throw new AssertionError(s"Unreachable; tlhs.tpe was ${tlhs.tpe} at $pos")
-          }
+    def folded: PreTransform =
+      foldUnaryOp(op, tlhs)
 
-        case _ =>
-          expandOps(folded)(cont)
-      }
+    op match {
+      case UnaryOp.WrapAsThrowable =>
+        typeTestResult(tlhs.tpe, ThrowableClassType.toNonNullable) match {
+          case TypeTestResult.Subtype =>
+            cont(tlhs)
+          case TypeTestResult.NotAnInstance =>
+            pretransformNew(AllocationSite.Anonymous, JavaScriptExceptionClass,
+                MethodIdent(AnyArgConstructorName), tlhs :: Nil)(cont)
+          case TypeTestResult.Unknown | TypeTestResult.SubtypeOrNull =>
+            cont(folded)
+          case TypeTestResult.NotAnInstanceUnlessNull =>
+            throw new AssertionError(s"Unreachable; tlhs.tpe was ${tlhs.tpe} at $pos")
+        }
+
+      case UnaryOp.UnwrapFromThrowable =>
+        typeTestResult(tlhs.tpe, JavaScriptExceptionClassType.toNonNullable,
+            testTypeKnownToBeFinal = true) match {
+          case TypeTestResult.Subtype | TypeTestResult.SubtypeOrNull =>
+            pretransformSelectCommon(AnyType, tlhs, optQualDeclaredType = None,
+                FieldIdent(exceptionFieldName), isLhsOfAssign = false)(cont)
+          case TypeTestResult.NotAnInstance =>
+            cont(checkNotNull(tlhs))
+          case TypeTestResult.Unknown =>
+            cont(folded)
+          case TypeTestResult.NotAnInstanceUnlessNull =>
+            throw new AssertionError(s"Unreachable; tlhs.tpe was ${tlhs.tpe} at $pos")
+        }
+
+      case _ =>
+        expandOps(folded)(cont)
     }
   }
 
@@ -3880,8 +4042,15 @@ private[optimizer] abstract class OptimizerCore(
     val BinaryOp(op, lhs, rhs) = tree
 
     pretransformExprs(lhs, rhs) { (tlhs, trhs) =>
-      expandOps(foldBinaryOp(op, tlhs, trhs))(cont)
+      pretransformBinaryOp(op, tlhs, trhs)(cont)
     }
+  }
+
+  private def pretransformBinaryOp(op: BinaryOp.Code, tlhs: PreTransform, trhs: PreTransform)(
+      cont: PreTransCont)(
+      implicit scope: Scope, pos: Position): TailRec[Tree] = {
+
+    expandOps(foldBinaryOp(op, tlhs, trhs))(cont)
   }
 
   /** Expands some unary and binary ops into lowered or optimized subexpressions.
@@ -4057,6 +4226,9 @@ private[optimizer] abstract class OptimizerCore(
 
     @inline def default = PreTransUnaryOp(op, arg)
 
+    def wasmUnaryOp(op: WasmUnaryOp.Code, lhs: PreTransform): PreTransTree =
+      PreTransTree(Transient(WasmUnaryOp(op, finishTransformExpr(lhs))))
+
     (op: @switch) match {
       case Boolean_! =>
         arg match {
@@ -4194,15 +4366,36 @@ private[optimizer] abstract class OptimizerCore(
             PreTransLit(IntLiteral(v.toInt))
           case PreTransUnaryOp(IntToDouble, x) =>
             x
+          case PreTransUnaryOp(FloatToDouble, x) if isWasm =>
+            wasmUnaryOp(WasmUnaryOp.I32TruncSatF32S, x)
           case _ =>
             default
         }
+
       case DoubleToFloat =>
         arg match {
           case PreTransLit(DoubleLiteral(v)) =>
             PreTransLit(FloatLiteral(v.toFloat))
           case PreTransUnaryOp(FloatToDouble, x) =>
             x
+          case PreTransUnaryOp(IntToDouble, x) if isWasm =>
+            wasmUnaryOp(WasmUnaryOp.F32ConvertI32S, x)
+          case PreTransUnaryOp(Double_sqrt, PreTransUnaryOp(FloatToDouble, x)) if isWasm =>
+            /* Fold the whole thing to `f32.sqrt`. The paper
+             *   When is Double Rounding Innocuous?
+             *   Samuel A. Figueroa. 1995. SIGNUM Newsl. 30, 3 (July 1995), 21–26.
+             *   https://doi.org/10.1145/221332.221334
+             * shows that using double-precision to compute the square root then
+             * rounding back down is "innocuous" (i.e., identical to performing
+             * the square root in single precision) if the number of bits in
+             * double precision is at least 2p+2, where p is the number of bits
+             * in single precision.
+             * Since 53 >= 2*24+2, we can apply that result.
+             * FYI, this is the same paper that justifies implementing elementary
+             * single-precision float arithmetic using `Math.fround(a + b)` in
+             * the JavaScript backend.
+             */
+            wasmUnaryOp(WasmUnaryOp.F32Sqrt, x)
           case _ =>
             default
         }
@@ -4242,6 +4435,8 @@ private[optimizer] abstract class OptimizerCore(
             PreTransLit(LongLiteral(v.toLong))
           case PreTransUnaryOp(IntToDouble, x) =>
             foldUnaryOp(IntToLong, x)
+          case PreTransUnaryOp(FloatToDouble, x) if isWasm =>
+            wasmUnaryOp(WasmUnaryOp.I64TruncSatF32S, x)
           case _ =>
             default
         }
@@ -4410,6 +4605,88 @@ private[optimizer] abstract class OptimizerCore(
             default
         }
 
+      // Math operations
+
+      case Float_abs =>
+        arg match {
+          case PreTransLit(FloatLiteral(v)) => PreTransLit(FloatLiteral(Math.abs(v)))
+          case _                            => default
+        }
+      case Double_abs =>
+        arg match {
+          case PreTransLit(DoubleLiteral(v)) => PreTransLit(DoubleLiteral(Math.abs(v)))
+          case _                             => default
+        }
+
+      case Double_floor =>
+        arg match {
+          case PreTransLit(DoubleLiteral(v)) =>
+            PreTransLit(DoubleLiteral(Math.floor(v)))
+          case PreTransUnaryOp(UnaryOp.FloatToDouble, x) if isWasm =>
+            /* Swap the operations to use a Wasm f32.floor.
+             * We can do that because floor is always exact.
+             * This is particularly useful when directly followed by a conversion
+             * in the other direction (DoubleToFloat), as the folding will then
+             * get rid of the chain FloatToDouble -> DoubleToFloat altogether.
+             */
+            PreTransUnaryOp(UnaryOp.FloatToDouble,
+                wasmUnaryOp(WasmUnaryOp.F32Floor, x))
+          case _ =>
+            default
+        }
+      case Double_ceil =>
+        arg match {
+          case PreTransLit(DoubleLiteral(v)) =>
+            PreTransLit(DoubleLiteral(Math.ceil(v)))
+          case PreTransUnaryOp(UnaryOp.FloatToDouble, x) if isWasm =>
+            // Same justification as above for floor
+            PreTransUnaryOp(UnaryOp.FloatToDouble,
+                wasmUnaryOp(WasmUnaryOp.F32Ceil, x))
+          case _ =>
+            default
+        }
+
+      case Double_sqrt =>
+        arg match {
+          case PreTransLit(DoubleLiteral(v)) => PreTransLit(DoubleLiteral(Math.sqrt(v)))
+          case _                             => default
+        }
+
+      // Conversion to string
+
+      case ToString =>
+        arg match {
+          case _ if arg.tpe.base == StringType =>
+            arg
+
+          case PreTransLit(literal) =>
+            def constant(s: String): PreTransform =
+              PreTransLit(StringLiteral(s))
+
+            def forFloatingPoint(value: Double): PreTransform =
+              jsNumberToString(value).fold[PreTransform](default)(s => constant(s))
+
+            literal match {
+              case CharLiteral(value)    => constant(value.toString)
+              case ByteLiteral(value)    => constant(value.toString)
+              case ShortLiteral(value)   => constant(value.toString)
+              case IntLiteral(value)     => constant(value.toString)
+              case LongLiteral(value)    => constant(value.toString)
+              case FloatLiteral(value)   => forFloatingPoint(value)
+              case DoubleLiteral(value)  => forFloatingPoint(value)
+              case BooleanLiteral(value) => constant(value.toString)
+              case Null()                => constant("null")
+              case Undefined()           => constant("undefined")
+              case ClassOf(_)            => default // TODO We could fold this, in theory
+
+              case StringLiteral(_) =>
+                throw new AssertionError("unreachable; handled by arg.tpe.base == StringType")
+            }
+
+          case _ =>
+            default
+        }
+
       case _ =>
         default
     }
@@ -4489,34 +4766,6 @@ private[optimizer] abstract class OptimizerCore(
     }
   }
 
-  /** Translate literals to their Scala.js String representation. */
-  private def foldToStringForString_+(preTrans: PreTransform)(
-      implicit pos: Position): PreTransform = preTrans match {
-    case PreTransLit(literal) =>
-      def constant(s: String): PreTransform =
-        PreTransLit(StringLiteral(s))
-
-      def forFloatingPoint(value: Double): PreTransform =
-        jsNumberToString(value).fold(preTrans)(s => constant(s))
-
-      literal match {
-        case CharLiteral(value)    => constant(value.toString)
-        case ByteLiteral(value)    => constant(value.toString)
-        case ShortLiteral(value)   => constant(value.toString)
-        case IntLiteral(value)     => constant(value.toString)
-        case LongLiteral(value)    => constant(value.toString)
-        case FloatLiteral(value)   => forFloatingPoint(value)
-        case DoubleLiteral(value)  => forFloatingPoint(value)
-        case BooleanLiteral(value) => constant(value.toString)
-        case Null()                => constant("null")
-        case Undefined()           => constant("undefined")
-        case _                     => preTrans
-      }
-
-    case _ =>
-      preTrans
-  }
-
   /* Following the ECMAScript 6 specification */
   private def jsNumberToString(value: Double): Option[String] = {
     if (1.0.toString == "1") {
@@ -4574,27 +4823,20 @@ private[optimizer] abstract class OptimizerCore(
         }
 
       case String_+ =>
-        val lhs1 = foldToStringForString_+(lhs)
-        val rhs1 = foldToStringForString_+(rhs)
-
-        @inline def stringDefault = PreTransBinaryOp(String_+, lhs1, rhs1)
-
-        (lhs1, rhs1) match {
+        (lhs, rhs) match {
           case (PreTransLit(StringLiteral(s1)), PreTransLit(StringLiteral(s2))) =>
             PreTransLit(StringLiteral(s1 + s2))
+          case (PreTransLit(StringLiteral("")), _) =>
+            rhs
           case (_, PreTransLit(StringLiteral(""))) =>
-            foldBinaryOp(op, rhs1, lhs1)
-          case (PreTransLit(StringLiteral("")), _) if rhs1.tpe.base == StringType =>
-            rhs1
+            lhs
           case (_, PreTransBinaryOp(String_+, rl, rr)) =>
-            foldBinaryOp(String_+, PreTransBinaryOp(String_+, lhs1, rl), rr)
+            foldBinaryOp(String_+, PreTransBinaryOp(String_+, lhs, rl), rr)
           case (PreTransBinaryOp(String_+, ll, PreTransLit(StringLiteral(lr))),
                   PreTransLit(StringLiteral(r))) =>
             PreTransBinaryOp(String_+, ll, PreTransLit(StringLiteral(lr + r)))
-          case (PreTransBinaryOp(String_+, PreTransLit(StringLiteral("")), lr), _) =>
-            PreTransBinaryOp(String_+, lr, rhs1)
           case _ =>
-            stringDefault
+            default
         }
 
       case Boolean_== | Boolean_!= =>
@@ -5420,6 +5662,38 @@ private[optimizer] abstract class OptimizerCore(
           case PreTransLit(ClassOf(elementTypeRef)) if elementTypeRef != VoidRef =>
             val arrayTypeRef = ArrayTypeRef.of(elementTypeRef)
             NewArray(arrayTypeRef, finishTransformExpr(rhs)).toPreTransform
+          case _ =>
+            default
+        }
+
+      case Float_min =>
+        (lhs, rhs) match {
+          case (PreTransLit(FloatLiteral(l)), PreTransLit(FloatLiteral(r))) =>
+            floatLit(Math.min(l, r))
+          case _ =>
+            default
+        }
+
+      case Float_max =>
+        (lhs, rhs) match {
+          case (PreTransLit(FloatLiteral(l)), PreTransLit(FloatLiteral(r))) =>
+            floatLit(Math.max(l, r))
+          case _ =>
+            default
+        }
+
+      case Double_min =>
+        (lhs, rhs) match {
+          case (PreTransLit(DoubleLiteral(l)), PreTransLit(DoubleLiteral(r))) =>
+            doubleLit(Math.min(l, r))
+          case _ =>
+            default
+        }
+
+      case Double_max =>
+        (lhs, rhs) match {
+          case (PreTransLit(DoubleLiteral(l)), PreTransLit(DoubleLiteral(r))) =>
+            doubleLit(Math.max(l, r))
           case _ =>
             default
         }
@@ -7447,26 +7721,16 @@ private[optimizer] object OptimizerCore {
     final val LongRotateLeft = LongBitCount + 1
     final val LongRotateRight = LongRotateLeft + 1
     final val LongToString = LongRotateRight + 1
-    final val LongCompare = LongToString + 1
 
-    final val CharacterCodePointToString = LongCompare + 1
+    final val CharacterCodePointToString = LongToString + 1
 
     final val StringCodePointAt = CharacterCodePointToString + 1
     final val StringSubstringStart = StringCodePointAt + 1
     final val StringSubstringStartEnd = StringSubstringStart + 1
 
     final val MathAbsLong = StringSubstringStartEnd + 1
-    final val MathAbsFloat = MathAbsLong + 1
-    final val MathAbsDouble = MathAbsFloat + 1
-    final val MathCeil = MathAbsDouble + 1
-    final val MathFloor = MathCeil + 1
-    final val MathRint = MathFloor + 1
-    final val MathSqrt = MathRint + 1
-    final val MathMinFloat = MathSqrt + 1
-    final val MathMinDouble = MathMinFloat + 1
-    final val MathMaxFloat = MathMinDouble + 1
-    final val MathMaxDouble = MathMaxFloat + 1
-    final val MathCopySignFloat = MathMaxDouble + 1
+    final val MathRint = MathAbsLong + 1
+    final val MathCopySignFloat = MathRint + 1
     final val MathCopySignDouble = MathCopySignFloat + 1
     final val MathMultiplyFull = MathCopySignDouble + 1
 
@@ -7585,8 +7849,7 @@ private[optimizer] object OptimizerCore {
 
     private val runtimeLongIntrinsics: List[(ClassName, List[(MethodName, Int)])] = List(
       ClassName("java.lang.Long$") -> List(
-        m("toString", List(J), ClassRef(BoxedStringClass)) -> LongToString,
-        m("compare", List(J, J), I) -> LongCompare
+        m("toString", List(J), ClassRef(BoxedStringClass)) -> LongToString
       ),
       ClassName("java.lang.Math$") -> List(
         m("abs", List(J), J) -> MathAbsLong,
@@ -7594,15 +7857,17 @@ private[optimizer] object OptimizerCore {
       )
     )
 
+    /** Wasm-only intrinsics that replace some String/Character ops with
+     *  JS string-builtin based transients in ESModule module kind.
+     */
     private val wasmJSStringIntrinsics: List[(ClassName, List[(MethodName, Int)])] = List(
+      ClassName("java.lang.Character$") -> List(
+        m("toString", List(I), StringClassRef) -> CharacterCodePointToString
+      ),
       ClassName("java.lang.String") -> List(
         m("codePointAt", List(I), I) -> StringCodePointAt,
         m("substring", List(I), StringClassRef) -> StringSubstringStart,
         m("substring", List(I, I), StringClassRef) -> StringSubstringStartEnd
-      ),
-      // string.builtins.fromCodePoint
-      ClassName("java.lang.Character$") -> List(
-        m("toString", List(I), StringClassRef) -> CharacterCodePointToString
       )
     )
 
@@ -7620,16 +7885,7 @@ private[optimizer] object OptimizerCore {
         m("rotateRight", List(J, I), J) -> LongRotateRight
       ),
       ClassName("java.lang.Math$") -> List(
-        m("abs", List(F), F) -> MathAbsFloat,
-        m("abs", List(D), D) -> MathAbsDouble,
-        m("ceil", List(D), D) -> MathCeil,
-        m("floor", List(D), D) -> MathFloor,
         m("rint", List(D), D) -> MathRint,
-        m("sqrt", List(D), D) -> MathSqrt,
-        m("min", List(F, F), F) -> MathMinFloat,
-        m("min", List(D, D), D) -> MathMinDouble,
-        m("max", List(F, F), F) -> MathMaxFloat,
-        m("max", List(D, D), D) -> MathMaxDouble,
         m("copySign", List(F, F), F) -> MathCopySignFloat,
         m("copySign", List(D, D), D) -> MathCopySignDouble
       )

@@ -60,7 +60,7 @@ object TestIRBuilder {
       methods: List[MethodDef] = Nil,
       jsConstructor: Option[JSConstructorDef] = None,
       jsMethodProps: List[JSMethodPropDef] = Nil,
-      jsNativeMembers: List[JSNativeMemberDef] = Nil,
+      topLevelImportDefs: List[TopLevelImportDef] = Nil,
       witTypeDef: Option[WitTypeDef] = None,
       witNativeMembers: List[WitNativeMemberDef] = Nil,
       topLevelExportDefs: List[TopLevelExportDef] = Nil,
@@ -69,7 +69,7 @@ object TestIRBuilder {
     val notHashed = ClassDef(ClassIdent(className), NON, kind, jsClassCaptures,
         superClass.map(ClassIdent(_)), interfaces.map(ClassIdent(_)),
         jsSuperClass, jsNativeLoadSpec, fields, methods, jsConstructor,
-        jsMethodProps, jsNativeMembers, witTypeDef, witAliases = Nil, witNativeMembers,
+        jsMethodProps, topLevelImportDefs, witTypeDef, witAliases = Nil, witNativeMembers,
         topLevelExportDefs)(
         optimizerHints)
     Hashers.hashClassDef(notHashed)

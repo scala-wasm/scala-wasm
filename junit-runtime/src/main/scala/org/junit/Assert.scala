@@ -411,8 +411,8 @@ object Assert {
     }
 
     throw new AssertionError(
-        s"${buildPrefix}expected ${formatClass(expectedThrowable)} " +
-        "to be thrown, but nothing was thrown")
+        buildPrefix +
+        s"expected ${formatClass(expectedThrowable)} to be thrown, but nothing was thrown")
 
     // scalastyle:on return
   }

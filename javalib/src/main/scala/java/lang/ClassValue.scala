@@ -16,20 +16,17 @@ import java.util.HashMap
 
 import scala.scalajs.js
 import scala.scalajs.js.annotation._
-import scala.scalajs.LinkingInfo
-import scala.scalajs.LinkingInfo.{ESVersion, moduleKind}
-import scala.scalajs.LinkingInfo.ModuleKind.{MinimalWasmModule, WasmComponent}
+import scala.scalajs.LinkingInfo._
 
 import Utils._
 
 abstract class ClassValue[T] protected () {
   private val jsMap: js.Map[Class[_], T] = {
-    LinkingInfo.linkTimeIf[js.Map[Class[_], T]](
-        moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    linkTimeIf[js.Map[Class[_], T]](
+        moduleKind == ModuleKind.WasmModule || moduleKind == ModuleKind.WasmComponent) {
       null
     } {
-      if (LinkingInfo.esVersion >= ESVersion.ES2015 ||
-          js.typeOf(js.Dynamic.global.Map) != "undefined") {
+      if (esVersion >= ESVersion.ES2015 || js.typeOf(js.Dynamic.global.Map) != "undefined") {
         new js.Map()
       } else {
         null
@@ -39,19 +36,19 @@ abstract class ClassValue[T] protected () {
 
   @inline
   private def useJSMap: scala.Boolean = {
-    /* The linking-info test allows to constant-fold this method as `true` when
-     * emitting ES 2015 code, which allows to dead-code-eliminate the branches
-     * using `HashMap`s, and therefore `HashMap` itself.
-     */
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    linkTimeIf(moduleKind == ModuleKind.WasmModule || moduleKind == ModuleKind.WasmComponent) {
       false
     } {
-      LinkingInfo.esVersion >= ESVersion.ES2015 || jsMap != null
+      /* The esVersion test allows to constant-fold this method as `true` when
+       * emitting ES 2015 code, which allows to dead-code-eliminate the branches
+       * using `HashMap`s, and therefore `HashMap` itself.
+       */
+      esVersion >= ESVersion.ES2015 || jsMap != null
     }
   }
 
   /* We use a HashMap instead of an IdentityHashMap because the latter is
-   * implemented in terms of the former anyway, to a HashMap is leaner and
+   * implemented in terms of the former anyway, so a HashMap is leaner and
    * faster.
    */
   private val javaMap: HashMap[Class[_], T] =
@@ -60,25 +57,28 @@ abstract class ClassValue[T] protected () {
 
   protected def computeValue(`type`: Class[_]): T
 
+  @noinline
   def get(`type`: Class[_]): T = {
-    LinkingInfo.linkTimeIf(moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
-      getJavaMap(`type`)
+    linkTimeIf(moduleKind == ModuleKind.WasmModule || moduleKind == ModuleKind.WasmComponent) {
+      getFromJavaMap(`type`)
     } {
-      if (useJSMap) {
+      if (useJSMap)
         mapGetOrElseUpdate(jsMap, `type`)(() => computeValue(`type`))
-      } else {
-        getJavaMap(`type`)
-      }
+      else
+        getFromJavaMap(`type`)
     }
   }
 
-  private def getJavaMap(`type`: Class[_]): T = {
+  @inline // a single actual call site
+  private def getFromJavaMap(`type`: Class[_]): T = {
     /* We first perform `get`, and if the result is null, we use
      * `containsKey` to disambiguate a present null from an absent key.
      * Since the purpose of ClassValue is to be used a cache indexed by Class
      * values, the expected use case will have more hits than misses, and so
      * this ordering should be faster on average than first performing `has`
      * then `get`.
+     *
+     * Note: we cannot use computeIfAbsent, because `null` is a valid value.
      */
     javaMap.get(`type`) match {
       case null =>
@@ -95,7 +95,7 @@ abstract class ClassValue[T] protected () {
   }
 
   def remove(`type`: Class[_]): Unit = {
-    LinkingInfo.linkTimeIf[Unit](moduleKind == MinimalWasmModule || moduleKind == WasmComponent) {
+    linkTimeIf[Unit](moduleKind == ModuleKind.WasmModule || moduleKind == ModuleKind.WasmComponent) {
       javaMap.remove(`type`)
     } {
       if (useJSMap)
